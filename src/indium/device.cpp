@@ -142,6 +142,323 @@ namespace {
 
 		return functionInfos;
 	}
+
+	constexpr uint32_t spirvHeaderWords = 5;
+	constexpr uint32_t spirvOpEntryPoint = 15;
+	constexpr uint32_t spirvOpTypeBool = 20;
+	constexpr uint32_t spirvOpTypeInt = 21;
+	constexpr uint32_t spirvOpTypeFloat = 22;
+	constexpr uint32_t spirvOpTypeVector = 23;
+	constexpr uint32_t spirvOpTypeMatrix = 24;
+	constexpr uint32_t spirvOpTypeImage = 25;
+	constexpr uint32_t spirvOpTypePointer = 32;
+	constexpr uint32_t spirvOpVariable = 59;
+	constexpr uint32_t spirvOpDecorate = 71;
+	constexpr uint32_t spirvStorageClassUniformConstant = 0;
+	constexpr uint32_t spirvStorageClassInput = 1;
+	constexpr uint32_t spirvDecorationLocation = 30;
+	constexpr uint32_t spirvDecorationBinding = 33;
+	constexpr uint32_t spirvDecorationDescriptorSet = 34;
+
+	struct SpirvVectorType {
+		uint32_t componentType = 0;
+		uint32_t componentCount = 0;
+	};
+
+	struct SpirvMatrixType {
+		uint32_t columnType = 0;
+		uint32_t columnCount = 0;
+	};
+
+	struct SpirvImageType {
+		uint32_t sampledType = 0;
+		uint32_t dim = 0;
+		uint32_t depth = 0;
+		uint32_t arrayed = 0;
+		uint32_t ms = 0;
+	};
+
+	struct SpirvPointerType {
+		uint32_t storageClass = 0;
+		uint32_t pointeeType = 0;
+	};
+
+	struct SpirvVariable {
+		uint32_t resultType = 0;
+		uint32_t storageClass = 0;
+	};
+
+	struct SpirvEntryMetadata {
+		std::unordered_map<uint32_t, std::string> inputTypesByLocation;
+		std::map<std::pair<uint32_t, uint32_t>, SpirvImageType> imagesBySetBinding;
+	};
+
+	struct SpirvModuleMetadata {
+		std::unordered_map<uint32_t, std::string> scalarTypes;
+		std::map<std::pair<uint32_t, std::string>, SpirvEntryMetadata> entryPoints;
+	};
+
+	bool spirvLiteralString(const std::vector<uint32_t>& words, size_t first, size_t limit, std::string& outText, size_t& end) {
+		outText.clear();
+		for (size_t at = first; at < limit; ++at) {
+			for (int byte = 0; byte < 4; ++byte) {
+				char c = static_cast<char>((words[at] >> (8 * byte)) & 0xff);
+				if (c == '\0') {
+					end = at + 1;
+					return true;
+				}
+				outText.push_back(c);
+			}
+		}
+		return false;
+	}
+
+	const char* spirvIntScalarName(uint32_t width, uint32_t signedness) {
+		if (signedness > 1) {
+			return nullptr;
+		}
+		switch (width) {
+			case 8: return signedness ? "char" : "uchar";
+			case 16: return signedness ? "short" : "ushort";
+			case 32: return signedness ? "int" : "uint";
+			case 64: return signedness ? "long" : "ulong";
+			default: return nullptr;
+		}
+	}
+
+	std::string resolveSpirvValueTypeName(
+		uint32_t typeId,
+		const std::unordered_map<uint32_t, std::string>& scalarTypes,
+		const std::unordered_map<uint32_t, SpirvVectorType>& vectorTypes,
+		const std::unordered_map<uint32_t, SpirvMatrixType>& matrixTypes
+	) {
+		if (auto scalar = scalarTypes.find(typeId); scalar != scalarTypes.end()) {
+			return scalar->second;
+		}
+		if (auto vec = vectorTypes.find(typeId); vec != vectorTypes.end()) {
+			if (vec->second.componentCount < 2 || vec->second.componentCount > 4) {
+				return {};
+			}
+			auto scalar = scalarTypes.find(vec->second.componentType);
+			if (scalar == scalarTypes.end()) {
+				return {};
+			}
+			return scalar->second + std::to_string(vec->second.componentCount);
+		}
+		if (auto mat = matrixTypes.find(typeId); mat != matrixTypes.end()) {
+			if (mat->second.columnCount < 2 || mat->second.columnCount > 4) {
+				return {};
+			}
+			auto colVec = vectorTypes.find(mat->second.columnType);
+			if (colVec == vectorTypes.end() || colVec->second.componentCount < 2 || colVec->second.componentCount > 4) {
+				return {};
+			}
+			auto scalar = scalarTypes.find(colVec->second.componentType);
+			if (scalar == scalarTypes.end() || (scalar->second != "float" && scalar->second != "half")) {
+				return {};
+			}
+			return scalar->second + std::to_string(mat->second.columnCount) + "x" + std::to_string(colVec->second.componentCount);
+		}
+		return {};
+	}
+
+	bool parseSpirvMetadata(const void* spirv, size_t length, SpirvModuleMetadata& out) {
+		const size_t wordCount = length / sizeof(uint32_t);
+		std::vector<uint32_t> words(wordCount);
+		std::memcpy(words.data(), spirv, length);
+
+		std::unordered_map<uint32_t, SpirvVectorType> vectorTypes;
+		std::unordered_map<uint32_t, SpirvMatrixType> matrixTypes;
+		std::unordered_map<uint32_t, SpirvImageType> imageTypes;
+		std::unordered_map<uint32_t, SpirvPointerType> pointerTypes;
+		std::unordered_map<uint32_t, SpirvVariable> variables;
+		std::unordered_map<uint32_t, uint32_t> locations;
+		std::unordered_map<uint32_t, uint32_t> bindings;
+		std::unordered_map<uint32_t, uint32_t> descriptorSets;
+		std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> entryPointInterfaces;
+
+		for (size_t at = spirvHeaderWords; at < wordCount;) {
+			uint32_t count = words[at] >> 16;
+			uint32_t opcode = words[at] & 0xffff;
+			if (count == 0 || at + count > wordCount) {
+				return false;
+			}
+			switch (opcode) {
+				case spirvOpEntryPoint: {
+					if (count < 4) {
+						return false;
+					}
+					std::string entryName;
+					size_t nameEnd = 0;
+					if (!spirvLiteralString(words, at + 3, at + count, entryName, nameEnd)) {
+						return false;
+					}
+					auto& ids = entryPointInterfaces[{ words[at + 1], std::move(entryName) }];
+					ids.insert(ids.end(), words.begin() + nameEnd, words.begin() + at + count);
+					break;
+				}
+				case spirvOpTypeBool:
+					if (count == 2) {
+						out.scalarTypes[words[at + 1]] = "bool";
+					}
+					break;
+				case spirvOpTypeInt:
+					if (count == 4) {
+						if (const char* name = spirvIntScalarName(words[at + 2], words[at + 3])) {
+							out.scalarTypes[words[at + 1]] = name;
+						}
+					}
+					break;
+				case spirvOpTypeFloat:
+					if (count == 3) {
+						if (words[at + 2] == 16) {
+							out.scalarTypes[words[at + 1]] = "half";
+						} else if (words[at + 2] == 32) {
+							out.scalarTypes[words[at + 1]] = "float";
+						}
+					}
+					break;
+				case spirvOpTypeVector:
+					if (count == 4) {
+						vectorTypes[words[at + 1]] = SpirvVectorType { words[at + 2], words[at + 3] };
+					}
+					break;
+				case spirvOpTypeMatrix:
+					if (count == 4) {
+						matrixTypes[words[at + 1]] = SpirvMatrixType { words[at + 2], words[at + 3] };
+					}
+					break;
+				case spirvOpTypeImage:
+					if (count >= 9) {
+						imageTypes[words[at + 1]] = SpirvImageType {
+							words[at + 2], words[at + 3], words[at + 4], words[at + 5], words[at + 6]
+						};
+					}
+					break;
+				case spirvOpTypePointer:
+					if (count == 4) {
+						pointerTypes[words[at + 1]] = SpirvPointerType { words[at + 2], words[at + 3] };
+					}
+					break;
+				case spirvOpVariable:
+					if (count >= 4) {
+						variables[words[at + 2]] = SpirvVariable { words[at + 1], words[at + 3] };
+					}
+					break;
+				case spirvOpDecorate:
+					if (count == 4) {
+						uint32_t target = words[at + 1];
+						uint32_t decoration = words[at + 2];
+						uint32_t value = words[at + 3];
+						if (decoration == spirvDecorationLocation) {
+							locations[target] = value;
+						} else if (decoration == spirvDecorationBinding) {
+							bindings[target] = value;
+						} else if (decoration == spirvDecorationDescriptorSet) {
+							descriptorSets[target] = value;
+						}
+					}
+					break;
+				default:
+					break;
+			}
+			at += count;
+		}
+
+		for (const auto& [entryKey, interfaceIDs]: entryPointInterfaces) {
+			auto& entryMeta = out.entryPoints[entryKey];
+			for (uint32_t varId: interfaceIDs) {
+				auto varIt = variables.find(varId);
+				if (varIt == variables.end()) {
+					continue;
+				}
+				auto ptrIt = pointerTypes.find(varIt->second.resultType);
+				if (ptrIt == pointerTypes.end() || ptrIt->second.storageClass != varIt->second.storageClass) {
+					continue;
+				}
+				if (varIt->second.storageClass == spirvStorageClassInput) {
+					auto locIt = locations.find(varId);
+					if (locIt == locations.end()) {
+						continue;
+					}
+					std::string typeName = resolveSpirvValueTypeName(
+						ptrIt->second.pointeeType, out.scalarTypes, vectorTypes, matrixTypes);
+					if (!typeName.empty()) {
+						entryMeta.inputTypesByLocation[locIt->second] = std::move(typeName);
+					}
+				} else if (varIt->second.storageClass == spirvStorageClassUniformConstant) {
+					auto setIt = descriptorSets.find(varId);
+					auto bindIt = bindings.find(varId);
+					auto imgIt = imageTypes.find(ptrIt->second.pointeeType);
+					if (setIt != descriptorSets.end() && bindIt != bindings.end() && imgIt != imageTypes.end()) {
+						entryMeta.imagesBySetBinding[{ setIt->second, bindIt->second }] = imgIt->second;
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	uint32_t spirvExecutionModelForFunctionType(Indium::FunctionType type) {
+		switch (type) {
+			case Indium::FunctionType::Vertex: return 0;
+			case Indium::FunctionType::Fragment: return 4;
+			case Indium::FunctionType::Kernel: return 5;
+			default: return std::numeric_limits<uint32_t>::max();
+		}
+	}
+
+	std::string formatSpirvTextureTypeName(
+		const SpirvImageType& image,
+		const Indium::BindingDescriptor& binding,
+		const std::unordered_map<uint32_t, std::string>& scalarTypes
+	) {
+		auto sampleIt = scalarTypes.find(image.sampledType);
+		if (sampleIt == scalarTypes.end()) {
+			return {};
+		}
+		const std::string& sampleScalar = sampleIt->second;
+		if (sampleScalar != "float" && sampleScalar != "half" && sampleScalar != "int" && sampleScalar != "uint") {
+			return {};
+		}
+
+		const char* access = nullptr;
+		switch (binding.textureAccessType) {
+			case Indium::TextureAccessType::Sample: access = "sample"; break;
+			case Indium::TextureAccessType::Read: access = "read"; break;
+			case Indium::TextureAccessType::Write: access = "write"; break;
+			case Indium::TextureAccessType::ReadWrite: access = "read_write"; break;
+			default: return {};
+		}
+
+		if ((image.ms != 0 && image.dim != 1) || (image.arrayed != 0 && (image.dim == 2 || image.dim == 5))) {
+			return {};
+		}
+
+		std::string className;
+		if (binding.texelBuffer || image.dim == 5) {
+			className = "texture_buffer";
+		} else {
+			// mslc emits depth=2 ("unknown") on sampled color textures; only depth=1 on 2D/Cube is depth.
+			bool isDepth = (image.depth == 1) && (image.dim == 1 || image.dim == 3);
+			className = isDepth ? "depth" : "texture";
+			switch (image.dim) {
+				case 0: className += "1d"; break;
+				case 1: className += "2d"; break;
+				case 2: className += "3d"; break;
+				case 3: className += "cube"; break;
+				default: return {};
+			}
+			if (image.ms == 1 && image.dim == 1) {
+				className += "_ms";
+			}
+			if (image.arrayed == 1 && (image.dim == 0 || image.dim == 1 || image.dim == 3)) {
+				className += "_array";
+			}
+		}
+
+		return className + "<" + sampleScalar + ", " + access + ">";
+	}
 }
 
 std::vector<std::shared_ptr<Indium::PrivateDevice>> Indium::globalDeviceList;
@@ -1311,6 +1628,11 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		return fail("reflection describes no functions");
 	}
 
+	SpirvModuleMetadata spirvMetadata;
+	if (!parseSpirvMetadata(spirv, length, spirvMetadata)) {
+		return fail("SPIR-V module is malformed");
+	}
+
 	for (const auto& [name, functionReflection]: reflection.functions) {
 		if (name.empty()) {
 			return fail("reflection describes a function with no name");
@@ -1389,6 +1711,52 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		}
 
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
+
+		{
+			std::set<std::pair<uint8_t, size_t>> seenArguments;
+			const uint32_t execModel = spirvExecutionModelForFunctionType(functionReflection.functionType);
+			const auto entryMetaIt = spirvMetadata.entryPoints.find({ execModel, name });
+			const SpirvEntryMetadata* entryMeta = entryMetaIt != spirvMetadata.entryPoints.end() ? &entryMetaIt->second : nullptr;
+
+			for (const auto& argument: functionReflection.arguments) {
+				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
+					return fail("function '" + name + "' has an argument of an unknown kind");
+				}
+				if (argument.kind == ArgumentKind::VertexInput && functionReflection.functionType != FunctionType::Vertex) {
+					return fail("function '" + name + "' is not a vertex function and has a vertex input argument");
+				}
+				if (!seenArguments.emplace(static_cast<uint8_t>(argument.kind), argument.index).second) {
+					return fail("function '" + name + "' has two arguments of the same kind with index " + std::to_string(argument.index));
+				}
+
+				ArgumentInfo resolved = argument;
+				if (resolved.typeName.empty() && entryMeta) {
+					if (resolved.kind == ArgumentKind::VertexInput) {
+						if (resolved.index <= std::numeric_limits<uint32_t>::max()) {
+							auto typeIt = entryMeta->inputTypesByLocation.find(static_cast<uint32_t>(resolved.index));
+							if (typeIt != entryMeta->inputTypesByLocation.end()) {
+								resolved.typeName = typeIt->second;
+							}
+						}
+					} else if (resolved.kind == ArgumentKind::Texture) {
+						for (const auto& binding: functionReflection.bindings) {
+							if (binding.type != BindingType::Texture || binding.index != resolved.index) {
+								continue;
+							}
+							if (binding.internalIndex <= std::numeric_limits<uint32_t>::max()) {
+								const uint32_t expectedSet = functionReflection.functionType == FunctionType::Fragment ? 1 : 0;
+								auto imgIt = entryMeta->imagesBySetBinding.find({ expectedSet, static_cast<uint32_t>(binding.internalIndex) });
+								if (imgIt != entryMeta->imagesBySetBinding.end()) {
+									resolved.typeName = formatSpirvTextureTypeName(imgIt->second, binding, spirvMetadata.scalarTypes);
+								}
+							}
+							break;
+						}
+					}
+				}
+				functionInfo.arguments.push_back(std::move(resolved));
+			}
+		}
 
 		{
 			std::unordered_set<std::string> interfaceNames;

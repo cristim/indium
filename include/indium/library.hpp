@@ -354,6 +354,12 @@ namespace Indium {
 		 * function allows no more than this.
 		 */
 		size_t maxTotalThreadsPerThreadgroup = 0;
+
+		/**
+		 * Buffers, textures, samplers and vertex inputs declared by the function.
+		 * Empty `typeName` entries on VertexInput and Texture are backfilled from the SPIR-V module.
+		 */
+		std::vector<ArgumentInfo> arguments;
 	};
 
 	/**
