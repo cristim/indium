@@ -412,7 +412,12 @@ void Indium::PrivateRenderCommandEncoder::applyDefaultState() {
 
 void Indium::PrivateRenderCommandEncoder::resetState() {
 	_privatePSO.reset();
-	_functionResources = {};
+	// Keep usedTextures across sub-encoders so endEncoding() still syncs shadow textures bound earlier.
+	for (auto& resources: _functionResources) {
+		resources.buffers.clear();
+		resources.textures.clear();
+		resources.samplers.clear();
+	}
 	_triangleFillMode = TriangleFillMode::Fill;
 	_depthClipMode = DepthClipMode::Clip;
 	applyDefaultState();
