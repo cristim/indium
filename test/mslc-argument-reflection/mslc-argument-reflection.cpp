@@ -1,0 +1,326 @@
+#include "shaders-spv.h"
+
+#include <indium/indium.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+unsigned failures = 0;
+
+void report(bool ok, const char* what) {
+	std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+	std::fflush(stdout);
+	failures += !ok;
+}
+
+const Indium::ArgumentInfo* findArgument(const std::vector<Indium::ArgumentInfo>& args, Indium::ArgumentKind kind, size_t index) {
+	for (const auto& arg: args) {
+		if (arg.kind == kind && arg.index == index) {
+			return &arg;
+		}
+	}
+	return nullptr;
+}
+
+bool vertexFormatForTypeName(const std::string& typeName, Indium::VertexFormat& outFormat, size_t& outSize) {
+	if (typeName == "float4") {
+		outFormat = Indium::VertexFormat::Float4;
+		outSize = sizeof(float) * 4;
+		return true;
+	}
+	if (typeName == "uint2") {
+		outFormat = Indium::VertexFormat::UInt2;
+		outSize = sizeof(uint32_t) * 2;
+		return true;
+	}
+	return false;
+}
+
+Indium::LibraryReflection validReflection() {
+	constexpr size_t noIndex = std::numeric_limits<size_t>::max();
+	Indium::LibraryReflection reflection;
+
+	auto& vert = reflection.functions["vertexMain"];
+	vert.functionType = Indium::FunctionType::Vertex;
+	vert.bindings.push_back(Indium::BindingDescriptor { 0, 0, noIndex, Indium::BindingType::VertexInput, Indium::TextureAccessType::Sample });
+	vert.bindings.push_back(Indium::BindingDescriptor { 2, 0, noIndex, Indium::BindingType::VertexInput, Indium::TextureAccessType::Sample });
+	vert.bindings.push_back(Indium::BindingDescriptor { 0, 0, noIndex, Indium::BindingType::Buffer, Indium::TextureAccessType::Sample });
+	vert.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::VertexInput, 0, "pos", "" });
+	vert.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::VertexInput, 2, "uv", "" });
+	vert.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::Buffer, 0, "params", "" });
+
+	auto& frag = reflection.functions["fragmentMain"];
+	frag.functionType = Indium::FunctionType::Fragment;
+	frag.bindings.push_back(Indium::BindingDescriptor { 0, 0, noIndex, Indium::BindingType::Buffer, Indium::TextureAccessType::Sample });
+	frag.bindings.push_back(Indium::BindingDescriptor { 0, 1, noIndex, Indium::BindingType::Texture, Indium::TextureAccessType::Sample });
+	frag.bindings.push_back(Indium::BindingDescriptor { 1, 2, noIndex, Indium::BindingType::Texture, Indium::TextureAccessType::Sample });
+	frag.bindings.push_back(Indium::BindingDescriptor { 0, 3, noIndex, Indium::BindingType::Sampler, Indium::TextureAccessType::Sample });
+	frag.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::Buffer, 0, "params", "" });
+	frag.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::Texture, 0, "colorTex", "" });
+	frag.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::Texture, 1, "depthTex", "" });
+	frag.arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::Sampler, 0, "samp", "" });
+
+	return reflection;
+}
+
+} // namespace
+
+int main() {
+	Indium::init(nullptr, 0, false);
+
+	{
+		if (Indium::copyAllDevices().empty()) {
+			std::printf("SKIP no device\n");
+			Indium::finit();
+			return 0;
+		}
+
+		auto device = Indium::createSystemDefaultDevice();
+		bool keepPolling = true;
+		std::thread pollingThread([&]() {
+			while (keepPolling) {
+				device->pollEvents(UINT64_MAX);
+			}
+		});
+
+		std::string error;
+		auto library = device->newLibrary(shaders_spv, shaders_spv_len, validReflection(), &error);
+		report(library != nullptr, "multi-entry-point mslc module loads");
+		if (!library) {
+			std::printf("newLibrary failed: %s\n", error.c_str());
+		}
+
+		if (library) {
+			auto vertexFn = library->newFunction("vertexMain");
+			auto fragFn = library->newFunction("fragmentMain");
+			report(vertexFn != nullptr && fragFn != nullptr, "vertexMain and fragmentMain functions resolve");
+
+			if (vertexFn && fragFn) {
+				const auto& vArgs = vertexFn->argumentInfo();
+				const auto* posArg = findArgument(vArgs, Indium::ArgumentKind::VertexInput, 0);
+				const auto* uvArg = findArgument(vArgs, Indium::ArgumentKind::VertexInput, 2);
+				const auto* vBufArg = findArgument(vArgs, Indium::ArgumentKind::Buffer, 0);
+				report(vArgs.size() == 3
+					&& posArg && posArg->name == "pos" && posArg->typeName == "float4"
+					&& uvArg && uvArg->name == "uv" && uvArg->typeName == "uint2"
+					&& vBufArg && vBufArg->name == "params",
+					"vertexMain argumentInfo resolves float4@0, uint2@2, and preserves buffer@0");
+
+				const auto& fArgs = fragFn->argumentInfo();
+				const auto* colorArg = findArgument(fArgs, Indium::ArgumentKind::Texture, 0);
+				const auto* depthArg = findArgument(fArgs, Indium::ArgumentKind::Texture, 1);
+				const auto* fBufArg = findArgument(fArgs, Indium::ArgumentKind::Buffer, 0);
+				const auto* sampArg = findArgument(fArgs, Indium::ArgumentKind::Sampler, 0);
+				report(fArgs.size() == 4
+					&& colorArg && colorArg->name == "colorTex" && colorArg->typeName == "texture2d<float, sample>"
+					&& depthArg && depthArg->name == "depthTex" && depthArg->typeName == "depth2d<float, sample>"
+					&& fBufArg && fBufArg->name == "params"
+					&& sampArg && sampArg->name == "samp",
+					"fragmentMain argumentInfo distinguishes texture2d (depth=2) from depth2d (depth=1)");
+
+				// Build VertexDescriptor dynamically from vertexFn->argumentInfo()
+				Indium::VertexDescriptor vertexDesc;
+				size_t stride = 0;
+				size_t posOffset = 0;
+				size_t uvOffset = 0;
+				size_t resolvedInputs = 0;
+				for (const auto& arg: vArgs) {
+					if (arg.kind != Indium::ArgumentKind::VertexInput) {
+						continue;
+					}
+					Indium::VertexFormat fmt = Indium::VertexFormat::Invalid;
+					size_t attrSize = 0;
+					if (!vertexFormatForTypeName(arg.typeName, fmt, attrSize)) {
+						continue;
+					}
+					vertexDesc.attributes[arg.index] = Indium::VertexAttributeDescriptor { fmt, stride, 1 };
+					if (arg.index == 0) {
+						posOffset = stride;
+					} else if (arg.index == 2) {
+						uvOffset = stride;
+					}
+					stride += attrSize;
+					++resolvedInputs;
+				}
+				vertexDesc.layouts[1] = Indium::VertexBufferLayoutDescriptor { stride, Indium::VertexStepFunction::PerVertex, 1 };
+				report(resolvedInputs == 2 && stride == 24, "VertexDescriptor dynamically built from vertexMain argumentInfo");
+
+				if (resolvedInputs == 2 && stride == 24) {
+					auto queue = device->newCommandQueue();
+
+					auto colorTexDesc = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, 2, 2, false);
+					colorTexDesc.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+					auto colorTex = device->newTexture(colorTexDesc);
+
+					auto depthTexDesc = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float, 2, 2, false);
+					depthTexDesc.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+					auto depthTex = device->newTexture(depthTexDesc);
+
+					constexpr size_t rtSize = 4;
+					auto targetDesc = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, rtSize, rtSize, false);
+					targetDesc.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+					auto targetTex = device->newTexture(targetDesc);
+
+					Indium::RenderPipelineDescriptor psoDesc {};
+					psoDesc.vertexFunction = vertexFn;
+					psoDesc.fragmentFunction = fragFn;
+					psoDesc.vertexDescriptor = vertexDesc;
+					psoDesc.colorAttachments.emplace_back();
+					psoDesc.colorAttachments[0].pixelFormat = Indium::PixelFormat::RGBA8Unorm;
+					auto pso = device->newRenderPipelineState(psoDesc);
+
+					auto vertexBuf = device->newBuffer(stride * 3, Indium::ResourceOptions::StorageModeShared);
+					auto* vb = static_cast<uint8_t*>(vertexBuf->contents());
+					const float positions[3][4] = {
+						{ -1.0f, -1.0f, 0.0f, 1.0f },
+						{  3.0f, -1.0f, 0.0f, 1.0f },
+						{ -1.0f,  3.0f, 0.0f, 1.0f },
+					};
+					const uint32_t uvs[3][2] = {
+						{ 128, 128 },
+						{ 128, 128 },
+						{ 128, 128 },
+					};
+					for (size_t i = 0; i < 3; ++i) {
+						std::memcpy(vb + i * stride + posOffset, positions[i], sizeof(positions[i]));
+						std::memcpy(vb + i * stride + uvOffset, uvs[i], sizeof(uvs[i]));
+					}
+
+					const std::array<float, 4> vertexTint { 0.5f, 1.0f, 1.0f, 1.0f };
+					auto vertexParams = device->newBuffer(vertexTint.data(), sizeof(vertexTint), Indium::ResourceOptions::StorageModeShared);
+					const std::array<float, 4> fragScale { 1.0f, 0.5f, 1.0f, 1.0f };
+					auto fragParams = device->newBuffer(fragScale.data(), sizeof(fragScale), Indium::ResourceOptions::StorageModeShared);
+					auto sampler = device->newSamplerState(Indium::SamplerDescriptor {});
+
+					auto readback = device->newBuffer(rtSize * rtSize * 4, Indium::ResourceOptions::StorageModeShared);
+					auto cmdBuf = queue->commandBuffer();
+
+					// Clear colorTex and depthTex to known values before sampling.
+					{
+						Indium::RenderPassDescriptor clearColorPass {};
+						clearColorPass.colorAttachments.emplace_back();
+						clearColorPass.colorAttachments[0].texture = colorTex;
+						clearColorPass.colorAttachments[0].loadAction = Indium::LoadAction::Clear;
+						clearColorPass.colorAttachments[0].storeAction = Indium::StoreAction::Store;
+						clearColorPass.colorAttachments[0].clearColor = Indium::ClearColor(0.8, 0.4, 0.2, 1.0);
+						clearColorPass.depthAttachment = Indium::RenderPassDepthAttachmentDescriptor();
+						clearColorPass.depthAttachment->texture = depthTex;
+						clearColorPass.depthAttachment->loadAction = Indium::LoadAction::Clear;
+						clearColorPass.depthAttachment->storeAction = Indium::StoreAction::Store;
+						clearColorPass.depthAttachment->clearDepth = 0.8;
+						cmdBuf->renderCommandEncoder(clearColorPass)->endEncoding();
+					}
+
+					{
+						Indium::RenderPassDescriptor drawPass {};
+						drawPass.colorAttachments.emplace_back();
+						drawPass.colorAttachments[0].texture = targetTex;
+						drawPass.colorAttachments[0].loadAction = Indium::LoadAction::Clear;
+						drawPass.colorAttachments[0].storeAction = Indium::StoreAction::Store;
+						drawPass.colorAttachments[0].clearColor = Indium::ClearColor(0.0, 0.0, 0.0, 0.0);
+						auto enc = cmdBuf->renderCommandEncoder(drawPass);
+						enc->setRenderPipelineState(pso);
+						enc->setVertexBuffer(vertexParams, 0, 0);
+						enc->setVertexBuffer(vertexBuf, 0, 1);
+						enc->setFragmentBuffer(fragParams, 0, 0);
+						enc->setFragmentTexture(colorTex, 0);
+						enc->setFragmentTexture(depthTex, 1);
+						enc->setFragmentSamplerState(sampler, 0);
+						enc->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+						enc->endEncoding();
+					}
+
+					{
+						auto blit = cmdBuf->blitCommandEncoder();
+						blit->copy(targetTex, 0, 0, Indium::Origin { 0, 0, 0 }, Indium::Size { rtSize, rtSize, 1 },
+							readback, 0, rtSize * 4, rtSize * rtSize * 4);
+						blit->endEncoding();
+					}
+
+					cmdBuf->commit();
+					cmdBuf->waitUntilCompleted();
+
+					const auto* px = static_cast<const uint8_t*>(readback->contents());
+					bool pixelsMatch = true;
+					for (size_t i = 0; i < rtSize * rtSize; ++i) {
+						int r = px[i * 4 + 0];
+						int g = px[i * 4 + 1];
+						int b = px[i * 4 + 2];
+						int a = px[i * 4 + 3];
+						if (std::abs(r - 102) > 3 || std::abs(g - 102) > 3 || std::abs(b - 51) > 3 || a != 255) {
+							pixelsMatch = false;
+							break;
+						}
+					}
+					report(pixelsMatch, "draw with dynamic VertexDescriptor renders expected non-zero RGBA on Lavapipe");
+				}
+			}
+		}
+
+		auto expectRejected = [&](const char* what, const void* spv, size_t len, const Indium::LibraryReflection& bad) {
+			std::string msg;
+			auto rejected = device->newLibrary(spv, len, bad, &msg);
+			report(!rejected && !msg.empty(), what);
+		};
+
+		{
+			auto bad = validReflection();
+			bad.functions["fragmentMain"].arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::VertexInput, 0, "bad", "" });
+			expectRejected("rejects VertexInput on fragment function", shaders_spv, shaders_spv_len, bad);
+		}
+
+		{
+			auto bad = validReflection();
+			bad.functions["vertexMain"].arguments.push_back(Indium::ArgumentInfo { Indium::ArgumentKind::VertexInput, 0, "dup", "" });
+			expectRejected("rejects duplicate (kind, index) within function", shaders_spv, shaders_spv_len, bad);
+		}
+
+		{
+			auto bad = validReflection();
+			bad.functions["vertexMain"].arguments.push_back(Indium::ArgumentInfo { static_cast<Indium::ArgumentKind>(99), 0, "bad", "" });
+			expectRejected("rejects unknown ArgumentKind", shaders_spv, shaders_spv_len, bad);
+		}
+
+		{
+			std::vector<uint32_t> badWords(shaders_spv_len / sizeof(uint32_t));
+			std::memcpy(badWords.data(), shaders_spv, shaders_spv_len);
+			// Corrupt word 5 (first instruction) with count=0.
+			badWords[5] = 0x00000011;
+			expectRejected("rejects SPIR-V instruction with count=0", badWords.data(), badWords.size() * sizeof(uint32_t), validReflection());
+		}
+
+		{
+			// Unterminated OpEntryPoint literal string (words[5..8] with no NUL byte, plus valid vertexMain\0 at end so string search finds it).
+			std::vector<uint32_t> badWords = {
+				0x07230203, 0x00010500, 0x00000000, 0x00000010, 0x00000000,
+				(4u << 16) | 15u, 0u, 1u, 0x41414141u,
+				(4u << 16) | 15u, 4u, 2u, 0x42424242u,
+			};
+			const char tail[] = "vertexMain\0fragmentMain\0";
+			size_t extraWords = (sizeof(tail) + 3) / 4;
+			badWords.push_back((static_cast<uint32_t>(extraWords + 2) << 16) | 5u);
+			badWords.push_back(1u);
+			size_t oldSize = badWords.size();
+			badWords.resize(oldSize + extraWords, 0);
+			std::memcpy(badWords.data() + oldSize, tail, sizeof(tail));
+			expectRejected("rejects unterminated OpEntryPoint literal string", badWords.data(), badWords.size() * sizeof(uint32_t), validReflection());
+		}
+
+		keepPolling = false;
+		device->wakeupEventLoop();
+		pollingThread.join();
+	}
+
+	Indium::finit();
+	return failures ? 1 : 0;
+}
