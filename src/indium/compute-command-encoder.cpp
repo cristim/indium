@@ -151,6 +151,20 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroup
 	// TODO: avoid re-binding descriptors on every dispatch
 	updateBindings();
 
+	static int dispLogCount = 0;
+	if (dispLogCount < 15) {
+		++dispLogCount;
+		fprintf(stderr, "[Indium] dispatchThreadgroups[%d]: grid=%zux%zux%zu tg=%zux%zux%zu cTex=%zu\n",
+			dispLogCount, threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth,
+			threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth,
+			_functionResources.usedTextures.size());
+		for (size_t ti = 0; ti < _functionResources.usedTextures.size(); ++ti) {
+			if (auto& t = _functionResources.usedTextures[ti]) {
+				fprintf(stderr, "  cTex[%zu]: %zux%zu fmt=%d\n", ti, t->width(), t->height(), (int)t->pixelFormat());
+			}
+		}
+	}
+
 	orderDispatch(nullptr, 0);
 
 	beginTimedDispatch(buf->commandBuffer());
