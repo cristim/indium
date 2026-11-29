@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -314,6 +315,73 @@ int main() {
 			badWords.resize(oldSize + extraWords, 0);
 			std::memcpy(badWords.data() + oldSize, tail, sizeof(tail));
 			expectRejected("rejects unterminated OpEntryPoint literal string", badWords.data(), badWords.size() * sizeof(uint32_t), validReflection());
+		}
+
+		{
+			auto fetchRefl = validReflection();
+			for (auto& binding: fetchRefl.functions["fragmentMain"].bindings) {
+				if (binding.type == Indium::BindingType::Texture && binding.index == 0) {
+					binding.textureAccessType = Indium::TextureAccessType::Fetch;
+				}
+			}
+			std::string fetchErr;
+			auto fetchLib = device->newLibrary(shaders_spv, shaders_spv_len, fetchRefl, &fetchErr);
+			auto fetchFrag = fetchLib ? fetchLib->newFunction("fragmentMain") : nullptr;
+			const auto* fetchArg = fetchFrag ? findArgument(fetchFrag->argumentInfo(), Indium::ArgumentKind::Texture, 0) : nullptr;
+			report(fetchArg && fetchArg->typeName == "texture2d<float, read>",
+				"TextureAccessType::Fetch resolves to texture2d<float, read>");
+		}
+
+		{
+			// Downgrade to SPIR-V 1.3 and strip UniformConstant globals from fragmentMain's OpEntryPoint interface.
+			std::vector<uint32_t> spv13(shaders_spv_len / sizeof(uint32_t));
+			std::memcpy(spv13.data(), shaders_spv, shaders_spv_len);
+			spv13[1] = 0x00010300u;
+
+			std::set<uint32_t> uniformConstantVars;
+			for (size_t at = 5; at < spv13.size();) {
+				uint32_t count = spv13[at] >> 16;
+				uint32_t opcode = spv13[at] & 0xffff;
+				if (opcode == 59 && count >= 4 && spv13[at + 3] == 0) {
+					uniformConstantVars.insert(spv13[at + 2]);
+				}
+				at += count;
+			}
+			std::vector<uint32_t> stripped;
+			stripped.insert(stripped.end(), spv13.begin(), spv13.begin() + 5);
+			for (size_t at = 5; at < spv13.size();) {
+				uint32_t count = spv13[at] >> 16;
+				uint32_t opcode = spv13[at] & 0xffff;
+				if (opcode == 15 && count >= 4 && spv13[at + 1] == 4) {
+					size_t nameStart = at + 3;
+					size_t nameEnd = nameStart;
+					while (nameEnd < at + count) {
+						uint32_t w = spv13[nameEnd++];
+						if ((w & 0xff) == 0 || ((w >> 8) & 0xff) == 0 || ((w >> 16) & 0xff) == 0 || ((w >> 24) & 0xff) == 0) {
+							break;
+						}
+					}
+					std::vector<uint32_t> kept(spv13.begin() + at, spv13.begin() + nameEnd);
+					for (size_t i = nameEnd; i < at + count; ++i) {
+						if (uniformConstantVars.count(spv13[i]) == 0) {
+							kept.push_back(spv13[i]);
+						}
+					}
+					kept[0] = (static_cast<uint32_t>(kept.size()) << 16) | 15u;
+					stripped.insert(stripped.end(), kept.begin(), kept.end());
+				} else {
+					stripped.insert(stripped.end(), spv13.begin() + at, spv13.begin() + at + count);
+				}
+				at += count;
+			}
+
+			std::string spv13Err;
+			auto lib13 = device->newLibrary(stripped.data(), stripped.size() * sizeof(uint32_t), validReflection(), &spv13Err);
+			auto frag13 = lib13 ? lib13->newFunction("fragmentMain") : nullptr;
+			const auto* c13 = frag13 ? findArgument(frag13->argumentInfo(), Indium::ArgumentKind::Texture, 0) : nullptr;
+			const auto* d13 = frag13 ? findArgument(frag13->argumentInfo(), Indium::ArgumentKind::Texture, 1) : nullptr;
+			report(c13 && c13->typeName == "texture2d<float, sample>" && d13 && d13->typeName == "depth2d<float, sample>",
+				"SPIR-V 1.3 module omitting UniformConstant from OpEntryPoint backfills textures");
 		}
 
 		keepPolling = false;

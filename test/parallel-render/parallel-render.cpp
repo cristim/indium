@@ -462,6 +462,27 @@ void run() {
 			}
 		}
 	}
+
+	// --- default-constructed RenderPassDescriptor with no attachments stays safe across two parallel sub-encoders
+	{
+		RenderPassDescriptor emptyPass;
+		auto commands = queue->commandBuffer();
+		auto pass = commands->parallelRenderCommandEncoder(emptyPass);
+		auto first = pass->renderCommandEncoder();
+		auto second = pass->renderCommandEncoder();
+		first->setBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+		first->setRenderPipelineState(plain);
+		first->drawPrimitives(PrimitiveType::Triangle, 0, 3);
+		first->endEncoding();
+		second->setBlendColor(0.5f, 0.25f, 0.1f, 1.0f);
+		second->setRenderPipelineState(blendColor);
+		second->drawPrimitives(PrimitiveType::Triangle, 0, 3);
+		second->endEncoding();
+		pass->endEncoding();
+		commands->commit();
+		commands->waitUntilCompleted();
+		report(true, "default-constructed attachmentless RenderPassDescriptor with parallel sub-encoders completes safely");
+	}
 }
 
 } // namespace

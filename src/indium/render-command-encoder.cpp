@@ -390,6 +390,9 @@ void Indium::PrivateRenderCommandEncoder::beginRenderPass(bool withInputAttachme
 
 
 void Indium::PrivateRenderCommandEncoder::applyDefaultState() {
+	if (!_renderPass) {
+		return;
+	}
 	auto buf = _privateCommandBuffer.lock();
 	auto vkCmdBuf = buf->commandBuffer();
 
@@ -420,6 +423,9 @@ void Indium::PrivateRenderCommandEncoder::resetState() {
 	}
 	_triangleFillMode = TriangleFillMode::Fill;
 	_depthClipMode = DepthClipMode::Clip;
+	if (!_renderPass) {
+		return;
+	}
 	applyDefaultState();
 	setStencilReferenceValue(0);
 	setVisibilityResultMode(VisibilityResultMode::Disabled, 0);
