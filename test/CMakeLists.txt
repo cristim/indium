@@ -138,6 +138,8 @@ add_iridium_check(indium-test-air-malformed-parameters air-malformed-parameters/
 add_test(NAME air-malformed-parameters COMMAND indium-test-air-malformed-parameters)
 add_iridium_check(indium-test-air-calls air-calls/air-calls.cpp)
 add_test(NAME air-calls COMMAND indium-test-air-calls)
+add_iridium_check(indium-test-air-memcpy air-memcpy/air-memcpy.cpp)
+add_test(NAME air-memcpy COMMAND indium-test-air-memcpy "${SPIRV_VAL}")
 add_iridium_check(indium-test-vertex-input-reflection vertex-input-reflection/vertex-input-reflection.cpp)
 add_test(NAME vertex-input-reflection COMMAND indium-test-vertex-input-reflection)
 
