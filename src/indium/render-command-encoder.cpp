@@ -22,9 +22,9 @@
 
 Indium::RenderCommandEncoder::~RenderCommandEncoder() {};
 
-Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& descriptor):
+Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& inDescriptor):
 	_privateCommandBuffer(commandBuffer),
-	_descriptor(descriptor),
+	_descriptor(inDescriptor),
 	_privateDevice(commandBuffer->privateDevice()),
 	_descriptorPools(_privateDevice->device())
 {
@@ -33,6 +33,47 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	auto vkDevice = _privateDevice->device();
 	auto vkCmdBuf = buf->commandBuffer();
 	_tracked = buf->hazardsTracked();
+
+	auto resolvesColor = [](const auto& color) {
+		return color.texture && (color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
+	};
+	auto normalizeAttachment = [&](auto& att, bool resolves) {
+		if (!att.texture || resolves) {
+			return;
+		}
+		auto type = att.texture->textureType();
+		static int normLogCount = 0;
+		if (normLogCount < 24) {
+			++normLogCount;
+			fprintf(stderr, "[Indium] PreNorm[%d]: %zux%zu fmt=%d type=%d lvl=%zu slice=%zu mips=%zu arr=%zu ptr=%p\n",
+				normLogCount, att.texture->width(), att.texture->height(), (int)att.texture->pixelFormat(),
+				(int)type, att.level, att.slice, att.texture->mipmapLevelCount(), att.texture->arrayLength(),
+				(void*)att.texture.get());
+		}
+		bool needsSliceView = att.level != 0 || att.slice != 0 ||
+			type == TextureType::eCube || type == TextureType::eCubeArray ||
+			att.texture->mipmapLevelCount() > 1 ||
+			(type == TextureType::e2DArray && _descriptor.renderTargetArrayLength <= 1);
+		if (needsSliceView) {
+			auto viewType = att.texture->sampleCount() > 1 ? TextureType::e2DMultisample : TextureType::e2D;
+			auto view = att.texture->newTextureView(att.texture->pixelFormat(), viewType, Range<size_t> { att.level, 1 }, Range<size_t> { att.slice, 1 });
+			if (view) {
+				att.texture = view;
+				att.level = 0;
+				att.slice = 0;
+			}
+		}
+	};
+	for (auto& color: _descriptor.colorAttachments) {
+		normalizeAttachment(color, resolvesColor(color));
+	}
+	if (_descriptor.depthAttachment) {
+		normalizeAttachment(*_descriptor.depthAttachment, false);
+	}
+	if (_descriptor.stencilAttachment) {
+		normalizeAttachment(*_descriptor.stencilAttachment, false);
+	}
+	const auto& descriptor = _descriptor;
 
 	// A pass may have no color attachments (a depth-only pass) and gaps between them; unused color
 	// attachments stay in the subpass as VK_ATTACHMENT_UNUSED so the pipeline's indices still match.
@@ -60,9 +101,6 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	if (!firstTexture && (descriptor.renderTargetWidth == 0 || descriptor.renderTargetHeight == 0)) {
 		return;
 	}
-	auto resolvesColor = [](const auto& color) {
-		return color.texture && (color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
-	};
 	for (const auto& color : descriptor.colorAttachments) {
 		_resolvedInPass.push_back(resolvesColor(color));
 		if (!color.texture) {
@@ -92,6 +130,17 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 			continue;
 		}
 		auto clearColor = color.clearColor;
+		static int rpLogCount = 0;
+		if (rpLogCount < 60 || color.texture->width() > 1000) {
+			if (rpLogCount < 100) {
+				++rpLogCount;
+				fprintf(stderr, "[Indium] RenderPass[%d]: att=%zux%zu fmt=%d load=%d store=%d clear=(%.2f,%.2f,%.2f,%.2f) depth=%d\n",
+					rpLogCount, color.texture->width(), color.texture->height(), (int)color.texture->pixelFormat(),
+					(int)color.loadAction, (int)color.storeAction,
+					clearColor.red, clearColor.green, clearColor.blue, clearColor.alpha,
+					depthStencilTexture ? 1 : 0);
+			}
+		}
 		VkClearValue clearValue {};
 		clearValue.color.float32[0] = clearColor.red;
 		clearValue.color.float32[1] = clearColor.green;
@@ -786,6 +835,103 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 	// TODO: avoid re-binding descriptors on every draw.
 	bool drawable = updateBindings();
 
+	static int drawLogCount = 0;
+	struct DebugPassAtt {
+		int drawIdx;
+		size_t attIdx;
+		std::shared_ptr<Texture> tex;
+	};
+	static std::vector<DebugPassAtt> g_debugAtts;
+	size_t attW = (!_descriptor.colorAttachments.empty() && _descriptor.colorAttachments[0].texture) ? _descriptor.colorAttachments[0].texture->width() : 0;
+	size_t attH = (!_descriptor.colorAttachments.empty() && _descriptor.colorAttachments[0].texture) ? _descriptor.colorAttachments[0].texture->height() : 0;
+	if (drawLogCount < 60 || (attW > 1000 && drawLogCount < 120)) {
+		++drawLogCount;
+		fprintf(stderr, "[Indium] drawPrimitives[%d]: drawable=%d prim=%d vStart=%zu vCount=%zu inst=%zu att=%zux%zu vTex=%zu fTex=%zu vBuf=%zu fBuf=%zu pso=\"%s\"\n",
+			drawLogCount, (int)drawable, (int)primitiveType, vertexStart, vertexCount, instanceCount, attW, attH,
+			_functionResources[0].usedTextures.size(), _functionResources[1].usedTextures.size(),
+			_functionResources[0].buffers.size(), _functionResources[1].buffers.size(),
+			_privatePSO ? _privatePSO->timingName().c_str() : "null");
+		for (size_t ti = 0; ti < _functionResources[1].textures.size(); ++ti) {
+			if (auto& t = _functionResources[1].textures[ti]) {
+				fprintf(stderr, "  fTexSlot[%zu]: %zux%zu fmt=%d type=%d lvl=%zu slice=%zu ptr=%p\n",
+					ti, t->width(), t->height(), (int)t->pixelFormat(), (int)t->textureType(),
+					t->parentRelativeLevel(), t->parentRelativeSlice(), (void*)t.get());
+			} else {
+				fprintf(stderr, "  fTexSlot[%zu]: NULL\n", ti);
+			}
+		}
+		if (drawLogCount == 1 || drawLogCount == 25 || drawLogCount == 26) {
+			for (int stage = 0; stage < 2; ++stage) {
+				const auto& bufs = _functionResources[stage].buffers;
+				for (size_t bi = 0; bi < bufs.size(); ++bi) {
+					const auto& b = bufs[bi].first;
+					size_t off = bufs[bi].second;
+					if (!b) {
+						fprintf(stderr, "  stage[%d] buf[%zu]: NULL\n", stage, bi);
+						continue;
+					}
+					size_t avail = b->length() > off ? (b->length() - off) : 0;
+					fprintf(stderr, "  stage[%d] buf[%zu]: len=%zu off=%zu avail=%zu floats:", stage, bi, b->length(), off, avail);
+					if (b->contents() && avail >= 4) {
+						const float* fp = reinterpret_cast<const float*>(static_cast<const uint8_t*>(b->contents()) + off);
+						size_t nf = std::min<size_t>(avail / 4, 20);
+						for (size_t fi = 0; fi < nf; ++fi) {
+							fprintf(stderr, " %.3f", fp[fi]);
+						}
+					}
+					fprintf(stderr, "\n");
+				}
+			}
+		}
+		if (drawLogCount == 1 || drawLogCount == 2 || drawLogCount == 3 || drawLogCount == 24 || drawLogCount == 25) {
+			for (size_t ai = 0; ai < _descriptor.colorAttachments.size(); ++ai) {
+				if (_descriptor.colorAttachments[ai].texture && _descriptor.colorAttachments[ai].texture->width() <= 768) {
+					g_debugAtts.push_back({ drawLogCount, ai, _descriptor.colorAttachments[ai].texture });
+				}
+			}
+		}
+		if (drawLogCount == 29 && !g_debugAtts.empty()) {
+			{
+				std::unique_lock ql(_privateDevice->graphicsQueueMutex());
+				DynamicVK::vkDeviceWaitIdle(_privateDevice->device());
+			}
+			for (const auto& item : g_debugAtts) {
+				size_t w = item.tex->width();
+				size_t h = item.tex->height();
+				size_t bpp = item.tex->pixelFormat() == PixelFormat::R8Unorm ? 1 : 4;
+				std::vector<uint8_t> row(w * bpp, 0);
+				try {
+					item.tex->getBytes(Region { { 0, h / 2, 0 }, { w, 1, 1 } }, 0, row.data(), w * bpp);
+					size_t nz = 0, nb = 0;
+					uint32_t sample = 0;
+					if (bpp == 4) {
+						for (size_t x = 0; x < w; ++x) {
+							uint32_t px = *reinterpret_cast<const uint32_t*>(row.data() + x * 4);
+							if (px != 0) ++nz;
+							if ((px & 0x00ffffffu) != 0) {
+								++nb;
+								if (sample == 0) sample = px;
+							}
+						}
+					} else {
+						for (size_t x = 0; x < w; ++x) {
+							if (row[x] != 0) {
+								++nz;
+								++nb;
+								if (sample == 0) sample = row[x];
+							}
+						}
+					}
+					fprintf(stderr, "[Indium] PassOutput[draw=%d att=%zu]: %zux%zu fmt=%d nz=%zu nb=%zu sample=0x%08x\n",
+						item.drawIdx, item.attIdx, w, h, (int)item.tex->pixelFormat(), nz, nb, sample);
+				} catch (const std::exception& e) {
+					fprintf(stderr, "[Indium] PassOutput[draw=%d att=%zu] err: %s\n", item.drawIdx, item.attIdx, e.what());
+				}
+			}
+			g_debugAtts.clear();
+		}
+	}
+
 	if (drawable) {
 		DynamicVK::vkCmdDraw(buf->commandBuffer(), vertexCount, instanceCount, vertexStart, baseInstance);
 	}
@@ -1147,6 +1293,21 @@ void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType pr
 
 	// TODO: avoid re-binding descriptors on every draw.
 	bool drawable = updateBindings();
+
+	static int drawIdxLogCount = 0;
+	if (drawIdxLogCount < 15) {
+		++drawIdxLogCount;
+		size_t attW = (!_descriptor.colorAttachments.empty() && _descriptor.colorAttachments[0].texture) ? _descriptor.colorAttachments[0].texture->width() : 0;
+		size_t attH = (!_descriptor.colorAttachments.empty() && _descriptor.colorAttachments[0].texture) ? _descriptor.colorAttachments[0].texture->height() : 0;
+		fprintf(stderr, "[Indium] drawIndexedPrimitives[%d]: drawable=%d idxCount=%zu inst=%zu att=%zux%zu vTex=%zu fTex=%zu\n",
+			drawIdxLogCount, (int)drawable, indexCount, instanceCount, attW, attH,
+			_functionResources[0].usedTextures.size(), _functionResources[1].usedTextures.size());
+		for (size_t ti = 0; ti < _functionResources[1].usedTextures.size(); ++ti) {
+			if (auto& t = _functionResources[1].usedTextures[ti]) {
+				fprintf(stderr, "  fTex[%zu]: %zux%zu fmt=%d\n", ti, t->width(), t->height(), (int)t->pixelFormat());
+			}
+		}
+	}
 
 	// we need to keep this buffer alive until we complete the render
 	_keepAliveBuffers.push_back(indexBuffer);

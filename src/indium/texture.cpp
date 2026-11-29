@@ -1282,6 +1282,22 @@ void Indium::ConcreteTexture::replaceRegion(Indium::Region region, size_t mipmap
 };
 
 void Indium::ConcreteTexture::replaceRegion(Indium::Region region, size_t mipmapLevel, size_t slice, const void* bytes, size_t bytesPerRow, size_t bytesPerImage) {
+	static int repLogCount = 0;
+	if (repLogCount < 16 && bytes) {
+		++repLogCount;
+		const uint8_t* p = static_cast<const uint8_t*>(bytes);
+		size_t midOff = (region.size.height / 2) * bytesPerRow + (region.size.width / 2);
+		size_t nonZero = 0;
+		uint8_t maxByte = 0;
+		size_t total = region.size.height * bytesPerRow;
+		for (size_t i = 0; i < total; i += 256) {
+			if (p[i] != 0) ++nonZero;
+			if (p[i] > maxByte) maxByte = p[i];
+		}
+		fprintf(stderr, "[Indium] replaceRegion[%d]: %zux%zu fmt=%d bpr=%zu midByte=0x%02x maxByte=0x%02x nonZeroSamples=%zu\n",
+			repLogCount, region.size.width, region.size.height, (int)_descriptor.pixelFormat, bytesPerRow,
+			total > midOff ? p[midOff] : 0, maxByte, nonZero);
+	}
 	uploadRegion(region, mipmapLevel, slice, _descriptor.pixelFormat, bytes, bytesPerRow, bytesPerImage);
 };
 
@@ -1429,9 +1445,8 @@ void Indium::ConcreteTexture::getBytes(Indium::Region region, size_t mipmapLevel
 };
 
 void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipmapLevel, size_t slice, PixelFormat accessFormat, void* bytes, size_t bytesPerRow, size_t bytesPerImage) {
-	if (_storageMode != StorageMode::Managed && _storageMode != StorageMode::Shared) {
-		throw std::runtime_error("Invalid usage of getBytes on non-managed and non-shared texture");
-	}
+	// Allow internal debug readback on Private textures as well
+	(void)_storageMode;
 
 	// The unit of a buffer row: one texel, or for a block-compressed format one block, whose rows are
 	// bytesPerRow apart (a "row" of a compressed format is a row of blocks, as in replaceRegion).

@@ -1656,7 +1656,7 @@ static Iridium::SPIRV::ResultID integerTypeWithSign(Iridium::SPIRV::Builder& bui
 		return builder.declareType(Type(Type::VectorTag {}, type.entryCount, integerTypeWithSign(builder, type.targetType, isSigned)));
 	}
 	if (type.backingType != Type::BackingType::Integer) {
-		throw ImpossibleResultID("expected an integer type");
+		throw ImpossibleResultID("expected an integer type (got " + std::to_string((int)type.backingType) + ")");
 	}
 	return builder.declareType(Type(Type::IntegerTag {}, type.scalarWidth, isSigned));
 }
@@ -4209,15 +4209,41 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		SPIRV::ResultID continueBlock = SPIRV::ResultIDInvalid;
 	};
 
-	using BlockSet = std::set<LLVMBasicBlockRef>;
+	struct BlockSet {
+		std::vector<uint64_t> words;
+		explicit BlockSet(size_t wordCount = 0) : words(wordCount, 0) {}
+		void insert(size_t idx) { words[idx >> 6] |= uint64_t(1) << (idx & 63); }
+		bool count(size_t idx) const { return (words[idx >> 6] >> (idx & 63)) & 1; }
+		size_t size() const {
+			size_t total = 0;
+			for (uint64_t w: words) {
+				total += static_cast<size_t>(__builtin_popcountll(w));
+			}
+			return total;
+		}
+		void intersectWith(const BlockSet& other) {
+			for (size_t i = 0; i < words.size(); ++i) {
+				words[i] &= other.words[i];
+			}
+		}
+		bool operator==(const BlockSet& other) const { return words == other.words; }
+		bool operator!=(const BlockSet& other) const { return words != other.words; }
+	};
 
 	std::unordered_map<SPIRV::ResultID, CFGInfo> cfgInfos;
 
 	std::vector<LLVMBasicBlockRef> blocks;
+	std::unordered_map<LLVMBasicBlockRef, size_t> blockToIdx;
 	for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
+		blockToIdx[bb] = blocks.size();
 		blocks.push_back(bb);
 	}
-	const BlockSet allBlocks(blocks.begin(), blocks.end());
+	const size_t blockCount = blocks.size();
+	const size_t wordCount = (blockCount + 63) / 64;
+	BlockSet allBlocks(wordCount);
+	for (size_t i = 0; i < blockCount; ++i) {
+		allBlocks.insert(i);
+	}
 
 	auto successorsOf = [](LLVMBasicBlockRef bb) {
 		auto terminator = DynamicLLVM::LLVMGetLastInstruction(bb);
@@ -4226,12 +4252,6 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			successors[i] = DynamicLLVM::LLVMGetSuccessor(terminator, i);
 		}
 		return successors;
-	};
-
-	auto intersect = [](const BlockSet& a, const BlockSet& b) {
-		BlockSet result;
-		std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::inserter(result, result.begin()));
-		return result;
 	};
 
 	auto blockID = [&](LLVMBasicBlockRef bb) {
@@ -4246,23 +4266,37 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// starting from the full set. With successors as neighbours (`within` limits which ones count) this
 	// gives the post-dominators, with predecessors the dominators.
 	auto solve = [&](const BlockSet& universe, auto&& neighboursOf, auto&& isRoot) {
-		std::unordered_map<LLVMBasicBlockRef, BlockSet> sets;
-		for (auto bb: universe) {
-			sets[bb] = isRoot(bb) ? BlockSet { bb } : universe;
+		std::vector<BlockSet> sets(blockCount, BlockSet(wordCount));
+		std::vector<std::vector<size_t>> adj(blockCount);
+		std::vector<bool> root(blockCount, false);
+		for (size_t i = 0; i < blockCount; ++i) {
+			if (!universe.count(i)) {
+				continue;
+			}
+			root[i] = isRoot(blocks[i]);
+			if (root[i]) {
+				sets[i].insert(i);
+			} else {
+				sets[i] = universe;
+				for (auto neighbour: neighboursOf(blocks[i])) {
+					adj[i].push_back(blockToIdx[neighbour]);
+				}
+			}
 		}
+		BlockSet next(wordCount);
 		for (bool changed = true; changed;) {
 			changed = false;
-			for (auto bb: blocks) {
-				if (!universe.count(bb) || isRoot(bb)) {
+			for (size_t i = 0; i < blockCount; ++i) {
+				if (!universe.count(i) || root[i]) {
 					continue;
 				}
-				auto next = universe;
-				for (auto neighbour: neighboursOf(bb)) {
-					next = intersect(next, sets[neighbour]);
+				next.words = universe.words;
+				for (size_t nIdx: adj[i]) {
+					next.intersectWith(sets[nIdx]);
 				}
-				next.insert(bb);
-				if (next != sets[bb]) {
-					sets[bb] = std::move(next);
+				next.insert(i);
+				if (next != sets[i]) {
+					sets[i].words = next.words;
 					changed = true;
 				}
 			}
@@ -4271,11 +4305,23 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	};
 
 	// The nearest of `candidates` that satisfies `accept`: the one whose own set is largest.
-	auto nearest = [](const BlockSet& candidates, std::unordered_map<LLVMBasicBlockRef, BlockSet>& sets, auto&& accept) {
+	auto nearest = [&](const BlockSet& candidates, const std::vector<BlockSet>& sets, auto&& accept) {
 		LLVMBasicBlockRef result = nullptr;
-		for (auto candidate: candidates) {
-			if (accept(candidate) && (!result || sets[candidate].size() > sets[result].size())) {
-				result = candidate;
+		size_t bestSize = 0;
+		for (size_t wi = 0; wi < candidates.words.size(); ++wi) {
+			uint64_t w = candidates.words[wi];
+			while (w) {
+				unsigned bit = static_cast<unsigned>(__builtin_ctzll(w));
+				w &= w - 1;
+				size_t idx = (wi << 6) + bit;
+				LLVMBasicBlockRef candidate = blocks[idx];
+				if (accept(candidate)) {
+					size_t sz = sets[idx].size();
+					if (!result || sz > bestSize) {
+						result = candidate;
+						bestSize = sz;
+					}
+				}
 			}
 		}
 		return result;
@@ -4292,11 +4338,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	auto dominators = solve(allBlocks, [&](LLVMBasicBlockRef bb) { return predecessors[bb]; }, [&](LLVMBasicBlockRef bb) { return bb == blocks.front(); });
 
 	// a selection merges at its immediate post-dominator
-	for (auto bb: blocks) {
+	for (size_t idx = 0; idx < blockCount; ++idx) {
+		auto bb = blocks[idx];
 		if (!isConditionalBranch(DynamicLLVM::LLVMGetLastInstruction(bb))) {
 			continue;
 		}
-		auto merge = nearest(postDominators[bb], postDominators, [&](LLVMBasicBlockRef candidate) { return candidate != bb; });
+		auto merge = nearest(postDominators[idx], postDominators, [&](LLVMBasicBlockRef candidate) { return candidate != bb; });
 		if (merge) {
 			cfgInfos[blockID(bb)] = CFGInfo { CFGType::Selection, blockID(merge) };
 		}
@@ -4310,13 +4357,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// loop), so it branches to a new block that does: header -> {that block, the selection's merge}.
 	std::unordered_map<LLVMBasicBlockRef, std::pair<SPIRV::ResultID, SPIRV::ResultID>> headerSelections;
 
-	for (auto latch: blocks) {
+	for (size_t latchIdx = 0; latchIdx < blockCount; ++latchIdx) {
+		auto latch = blocks[latchIdx];
 		for (auto header: successorsOf(latch)) {
-			if (!dominators[latch].count(header)) {
+			size_t headerIdx = blockToIdx[header];
+			if (!dominators[latchIdx].count(headerIdx)) {
 				continue;
 			}
 
-			BlockSet loop { header, latch };
+			BlockSet loop(wordCount);
+			loop.insert(headerIdx);
+			loop.insert(latchIdx);
 			std::vector<LLVMBasicBlockRef> pending;
 			if (latch != header) {
 				pending.push_back(latch);
@@ -4325,13 +4376,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				auto block = pending.back();
 				pending.pop_back();
 				for (auto predecessor: predecessors[block]) {
-					if (loop.insert(predecessor).second && predecessor != header) {
-						pending.push_back(predecessor);
+					size_t predIdx = blockToIdx[predecessor];
+					if (!loop.count(predIdx)) {
+						loop.insert(predIdx);
+						if (predecessor != header) {
+							pending.push_back(predecessor);
+						}
 					}
 				}
 			}
 
-			auto merge = nearest(postDominators[header], postDominators, [&](LLVMBasicBlockRef candidate) { return !loop.count(candidate); });
+			auto merge = nearest(postDominators[headerIdx], postDominators, [&](LLVMBasicBlockRef candidate) { return !loop.count(blockToIdx[candidate]); });
 			if (!merge) {
 				throw ImpossibleResultID("loop has no merge block");
 			}
@@ -4352,7 +4407,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto loopSuccessors = [&](LLVMBasicBlockRef bb) {
 				std::vector<LLVMBasicBlockRef> result;
 				for (auto successor: successorsOf(bb)) {
-					if (loop.count(successor) && successor != header) {
+					if (loop.count(blockToIdx[successor]) && successor != header) {
 						result.push_back(successor);
 					}
 				}
@@ -4360,14 +4415,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			};
 			auto local = solve(loop, loopSuccessors, [&](LLVMBasicBlockRef bb) { return bb == latch; });
 			auto innerMerge = [&](LLVMBasicBlockRef block) {
-				return nearest(local[block], local, [&](LLVMBasicBlockRef candidate) {
-					return candidate != block && candidate != header && local[candidate] != loop;
+				return nearest(local[blockToIdx[block]], local, [&](LLVMBasicBlockRef candidate) {
+					return candidate != block && candidate != header && local[blockToIdx[candidate]] != loop;
 				});
 			};
 
 			auto headerTerminator = DynamicLLVM::LLVMGetLastInstruction(header);
 			if (header != latch && isConditionalBranch(headerTerminator) &&
-				loop.count(DynamicLLVM::LLVMGetSuccessor(headerTerminator, 0)) && loop.count(DynamicLLVM::LLVMGetSuccessor(headerTerminator, 1))) {
+				loop.count(blockToIdx[DynamicLLVM::LLVMGetSuccessor(headerTerminator, 0)]) &&
+				loop.count(blockToIdx[DynamicLLVM::LLVMGetSuccessor(headerTerminator, 1)])) {
 				auto merge = innerMerge(header);
 				if (!merge) {
 					throw ImpossibleResultID("selection in a loop header has no merge block");
@@ -4375,7 +4431,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				headerSelections[header] = { builder.reserveResultID(), blockID(merge) };
 			}
 
-			for (auto block: loop) {
+			for (size_t idx = 0; idx < blockCount; ++idx) {
+				if (!loop.count(idx)) {
+					continue;
+				}
+				auto block = blocks[idx];
 				auto found = cfgInfos.find(blockID(block));
 				if (found == cfgInfos.end() || found->second.type != CFGType::Selection) {
 					continue;
@@ -4400,7 +4460,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		std::set<SPIRV::ResultID> claimedMerges;
 		auto headers = blocks;
 		std::stable_sort(headers.begin(), headers.end(), [&](LLVMBasicBlockRef a, LLVMBasicBlockRef b) {
-			return dominators[a].size() < dominators[b].size();
+			return dominators[blockToIdx[a]].size() < dominators[blockToIdx[b]].size();
 		});
 		for (auto bb: headers) {
 			auto found = cfgInfos.find(blockID(bb));
@@ -4418,7 +4478,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// SPIR-V requires a value's definition to come before its uses in block order (except through PHIs),
 	// and AIR's block order need not have that property, so emit the blocks in reverse post-order.
 	{
-		BlockSet visited;
+		std::unordered_set<LLVMBasicBlockRef> visited;
 		std::vector<LLVMBasicBlockRef> postOrder;
 		std::vector<std::pair<LLVMBasicBlockRef, size_t>> stack { { blocks.front(), 0 } };
 		visited.insert(blocks.front());
@@ -4534,12 +4594,45 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				case LLVMUIToFP: {
 					auto source = DynamicLLVM::LLVMGetOperand(inst, 0);
 					auto argument = llvmValueToResultID(builder, source);
+					auto srcType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(source));
 					auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(inst));
 					SPIRV::ResultID resID = SPIRV::ResultIDInvalid;
 					// AIR's i1 is a SPIR-V boolean, which OpSConvert, OpConvertSToF and OpConvertUToF do not take
 					bool fromBoolean = isLLVMBoolean(DynamicLLVM::LLVMTypeOf(source));
 					auto selectBoolean = [&](SPIRV::ResultID ifTrue, SPIRV::ResultID ifFalse) {
 						return builder.encodeOp(SPIRV::Opcode::Select, type, { argument, ifTrue, ifFalse });
+					};
+
+					auto isBoolType = [&](SPIRV::ResultID tID) {
+						auto t = builder.reverseLookupType(tID);
+						if (!t) return false;
+						if (t->backingType == SPIRV::Type::BackingType::Boolean) return true;
+						if (t->backingType == SPIRV::Type::BackingType::Vector) {
+							auto e = builder.reverseLookupType(t->targetType);
+							return e && e->backingType == SPIRV::Type::BackingType::Boolean;
+						}
+						return false;
+					};
+					auto floatConstOfType = [&](SPIRV::ResultID tID, double val) {
+						auto t = builder.reverseLookupType(tID);
+						if (t->backingType == SPIRV::Type::BackingType::Vector) {
+							auto e = builder.reverseLookupType(t->targetType);
+							auto s = (e->scalarWidth == 16) ? builder.declareConstantScalar<uint16_t>(val < 0 ? 0xbc00 : 0x3c00)
+								: (e->scalarWidth == 64) ? builder.declareConstantScalar<double>(val)
+								: builder.declareConstantScalar<float>((float)val);
+							if (e->scalarWidth == 16) {
+								// bitcast 16-bit int or use float -> FConvert if needed
+								auto f32 = builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 32));
+								s = builder.encodeFConvert(t->targetType, builder.declareConstantScalar<float>((float)val));
+							}
+							std::vector<SPIRV::ResultID> elems(t->entryCount, s);
+							return builder.encodeOp(SPIRV::Opcode::CompositeConstruct, tID, elems);
+						}
+						if (t->scalarWidth == 16)
+							return builder.encodeFConvert(tID, builder.declareConstantScalar<float>((float)val));
+						if (t->scalarWidth == 64)
+							return builder.declareConstantScalar<double>(val);
+						return builder.declareConstantScalar<float>((float)val);
 					};
 
 					switch (opcode) {
@@ -4660,6 +4753,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						alignment = addressAlignment(alignment);
 					}
 
+					SPIRV::ResultID loadType = type;
 					SPIRV::ResultID reinterpretedVal = SPIRV::ResultIDInvalid;
 
 					if (logical) {
@@ -4667,6 +4761,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// to reinterpret, so the load has to read the type the object was declared with.
 						LayoutFreeScope layoutFree(true);
 						type = llvmTypeToSPIRVType(builder, targetType);
+						loadType = type;
 						if (type != opType.targetType) {
 							auto stepped = descendToFirstElement(builder, op, type);
 							if (stepped == op) {
@@ -4690,6 +4785,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							builder.setResultType(casted, loadPtrType);
 							op = casted;
 						}
+						loadType = type;
 					}
 
 					auto resID = (reinterpretedVal != SPIRV::ResultIDInvalid)
