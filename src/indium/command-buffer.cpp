@@ -265,32 +265,37 @@ void Indium::PrivateCommandBuffer::commit() {
 
 		_committed = true;
 
+		std::vector<std::shared_ptr<PrivateTexture>> precommitted;
+		const auto runPrecommit = [&](const std::shared_ptr<Texture>& texture) {
+			if (!texture) return;
+			if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+				if (std::find(precommitted.begin(), precommitted.end(), privateTexture) == precommitted.end()) {
+					precommitted.push_back(privateTexture);
+					privateTexture->precommit(shared_from_this());
+				}
+			}
+		};
+
 		for (const auto& encoder: _commandEncoders) {
 			if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
 				for (const auto& texture: renderEncoder->readOnlyTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
+					runPrecommit(texture);
 				}
 				for (const auto& texture: renderEncoder->readWriteTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
+					runPrecommit(texture);
 				}
 			} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
 				for (const auto& texture: blitEncoder->readOnlyTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
+					runPrecommit(texture);
 				}
 				for (const auto& texture: blitEncoder->readWriteTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
+					runPrecommit(texture);
+				}
+			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+				for (const auto& texture: computeEncoder->usedTextures()) {
+					runPrecommit(texture);
 				}
 			}
-
-			// TODO: same for other encoders
 		}
 
 		// The batches of a command buffer with event operations are separate queue submissions, which a queue need
@@ -459,6 +464,20 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 					readWriteTextures.push_back(tex);
 				}
 			}
+		} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+			for (const auto& tex : computeEncoder->usedTextures()) {
+				if (!tex) continue;
+				auto priv = std::dynamic_pointer_cast<PrivateTexture>(tex);
+				if (priv && priv->mayBeWrittenByShader()) {
+					if (std::find(readWriteTextures.begin(), readWriteTextures.end(), tex) == readWriteTextures.end()) {
+						readWriteTextures.push_back(tex);
+					}
+				} else {
+					if (std::find(readOnlyTextures.begin(), readOnlyTextures.end(), tex) == readOnlyTextures.end()) {
+						readOnlyTextures.push_back(tex);
+					}
+				}
+			}
 		}
 
 		// TODO: implement this for other encoders (we need to synchronize those texture accesses as well)
@@ -623,7 +642,9 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 	// now that the binary semaphore signals are pending, we can allow them to be used
 	for (size_t i = 0; i < readWriteTextures.size(); ++i) {
 		if (presentationSemaphores[i]) {
-			std::dynamic_pointer_cast<PrivateTexture>(readWriteTextures[i])->endUpdatingPresentationSemaphore();
+			if (auto privTex = std::dynamic_pointer_cast<PrivateTexture>(readWriteTextures[i])) {
+				privTex->endUpdatingPresentationSemaphore();
+			}
 		}
 	}
 
@@ -634,7 +655,9 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 		drawables = _drawablesToPresent;
 	}
 	for (const auto& drawable: drawables) {
-		drawable->present();
+		if (drawable) {
+			drawable->present();
+		}
 	}
 };
 
