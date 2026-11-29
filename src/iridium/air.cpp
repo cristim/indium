@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <functional>
 #include <cmath>
+#include <numeric>
 
 namespace DynamicLLVM = Iridium::DynamicLLVM;
 
@@ -229,6 +230,244 @@ private:
 // alignment (12-byte float3 objects sit 16 bytes apart).
 static size_t allocationSize(const Iridium::SPIRV::Type& type) {
 	return (type.size + type.alignment - 1) & ~(type.alignment - 1);
+}
+
+static Iridium::SPIRV::ResultID offsetPhysicalPointer(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID basePtr, Iridium::SPIRV::ResultID targetPtrType, uint64_t byteOffset) {
+	using namespace Iridium::SPIRV;
+	if (byteOffset == 0) {
+		if (builder.lookupResultType(basePtr) == targetPtrType) {
+			return basePtr;
+		}
+		auto casted = builder.encodeBitcast(targetPtrType, basePtr);
+		builder.setResultType(casted, targetPtrType);
+		return casted;
+	}
+	auto uint64Type = builder.declareType(Type(Type::IntegerTag {}, 64, false));
+	auto asInteger = builder.encodeConvertPtrToU(uint64Type, basePtr);
+	builder.setResultType(asInteger, uint64Type);
+	auto added = builder.encodeArithBinop(Opcode::IAdd, uint64Type, asInteger, builder.declareConstantScalar<uint64_t>(byteOffset));
+	builder.setResultType(added, uint64Type);
+	auto result = builder.encodeConvertUToPtr(targetPtrType, added);
+	builder.setResultType(result, targetPtrType);
+	return result;
+}
+
+struct MemcpyLeaf {
+	std::vector<uint32_t> accessIndices;
+	Iridium::SPIRV::ResultID typeID;
+	Iridium::SPIRV::Type typeInfo;
+	size_t byteOffset;
+};
+
+static bool isSupportedMemcpyLeafType(Iridium::SPIRV::Builder& builder, const Iridium::SPIRV::Type& info) {
+	using Iridium::SPIRV::Type;
+	if (info.backingType == Type::BackingType::Integer || info.backingType == Type::BackingType::FloatingPoint) {
+		return info.scalarWidth == 32 || info.scalarWidth == 64;
+	}
+	if (info.backingType == Type::BackingType::Vector) {
+		auto elem = builder.reverseLookupType(info.targetType);
+		return elem && (elem->backingType == Type::BackingType::Integer || elem->backingType == Type::BackingType::FloatingPoint)
+			&& (elem->scalarWidth == 32 || elem->scalarWidth == 64);
+	}
+	return false;
+}
+
+static void collectMemcpyLeaves(
+	Iridium::SPIRV::Builder& builder,
+	Iridium::SPIRV::ResultID typeID,
+	size_t baseOffset,
+	uint64_t bytes,
+	std::vector<uint32_t>& path,
+	std::vector<MemcpyLeaf>& leaves,
+	bool& boundaryMatch
+) {
+	using Iridium::SPIRV::Type;
+	auto infoOpt = builder.reverseLookupType(typeID);
+	if (!infoOpt) {
+		throw ImpossibleResultID("llvm.memcpy target has unknown SPIR-V type");
+	}
+	const auto& info = *infoOpt;
+	if (baseOffset + info.size == bytes || baseOffset + allocationSize(info) == bytes) {
+		boundaryMatch = true;
+	}
+	if (info.backingType == Type::BackingType::Structure) {
+		for (uint32_t i = 0; i < info.structureMembers.size(); ++i) {
+			size_t memberOffset = baseOffset + info.structureMembers[i].offset;
+			if (memberOffset >= bytes) {
+				if (memberOffset == bytes) {
+					boundaryMatch = true;
+				}
+				break;
+			}
+			path.push_back(i);
+			collectMemcpyLeaves(builder, info.structureMembers[i].id, memberOffset, bytes, path, leaves, boundaryMatch);
+			path.pop_back();
+		}
+		return;
+	}
+	if (info.backingType == Type::BackingType::Array) {
+		auto elemInfo = builder.reverseLookupType(info.targetType);
+		if (!elemInfo) {
+			throw ImpossibleResultID("llvm.memcpy array element has unknown SPIR-V type");
+		}
+		size_t stride = allocationSize(*elemInfo);
+		for (uint32_t i = 0; i < info.entryCount; ++i) {
+			size_t elemOffset = baseOffset + i * stride;
+			if (elemOffset >= bytes) {
+				if (elemOffset == bytes) {
+					boundaryMatch = true;
+				}
+				break;
+			}
+			path.push_back(i);
+			collectMemcpyLeaves(builder, info.targetType, elemOffset, bytes, path, leaves, boundaryMatch);
+			path.pop_back();
+		}
+		return;
+	}
+	if (!isSupportedMemcpyLeafType(builder, info)) {
+		throw ImpossibleResultID("llvm.memcpy leaf type is unsupported in Vulkan SPIR-V");
+	}
+	if (baseOffset + info.size > bytes) {
+		throw ImpossibleResultID("llvm.memcpy copies a partial leaf");
+	}
+	leaves.push_back(MemcpyLeaf { path, typeID, info, baseOffset });
+}
+
+static Iridium::SPIRV::ResultID accessLogicalLeaf(
+	Iridium::SPIRV::Builder& builder,
+	Iridium::SPIRV::ResultID basePtr,
+	Iridium::SPIRV::StorageClass sc,
+	const MemcpyLeaf& leaf
+) {
+	using namespace Iridium::SPIRV;
+	if (leaf.accessIndices.empty()) {
+		return basePtr;
+	}
+	std::vector<ResultID> idxIDs;
+	idxIDs.reserve(leaf.accessIndices.size());
+	for (uint32_t idx: leaf.accessIndices) {
+		idxIDs.push_back(builder.declareConstantScalar<int32_t>(static_cast<int32_t>(idx)));
+	}
+	auto ptrType = builder.declareType(Type(Type::PointerTag {}, sc, leaf.typeID, 8));
+	auto ptr = builder.encodeAccessChain(ptrType, basePtr, std::move(idxIDs));
+	builder.setResultType(ptr, ptrType);
+	return ptr;
+}
+
+static std::vector<MemcpyLeaf> gatherValidatedMemcpyLeaves(
+	Iridium::SPIRV::Builder& builder,
+	Iridium::SPIRV::ResultID targetTypeID,
+	uint64_t bytes
+) {
+	auto targetInfo = builder.reverseLookupType(targetTypeID);
+	if (!targetInfo || bytes > allocationSize(*targetInfo)) {
+		throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
+	}
+	std::vector<uint32_t> path;
+	std::vector<MemcpyLeaf> leaves;
+	bool boundaryMatch = false;
+	collectMemcpyLeaves(builder, targetTypeID, 0, bytes, path, leaves, boundaryMatch);
+	if (leaves.empty() || !boundaryMatch) {
+		throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
+	}
+	return leaves;
+}
+
+static void emitMemcpy(
+	Iridium::SPIRV::Builder& builder,
+	Iridium::SPIRV::ResultID dstID,
+	Iridium::SPIRV::ResultID srcID,
+	uint64_t bytes
+) {
+	using namespace Iridium::SPIRV;
+	auto dstTypeOpt = builder.reverseLookupType(builder.lookupResultType(dstID));
+	auto srcTypeOpt = builder.reverseLookupType(builder.lookupResultType(srcID));
+	if (!dstTypeOpt || !srcTypeOpt) {
+		throw ImpossibleResultID("llvm.memcpy pointer operand has no recorded type");
+	}
+	auto dstSC = dstTypeOpt->pointerStorageClass;
+	auto srcSC = srcTypeOpt->pointerStorageClass;
+
+	if (dstSC == StorageClass::PhysicalStorageBuffer && srcSC == StorageClass::PhysicalStorageBuffer) {
+		if ((bytes % 4) != 0) {
+			throw ImpossibleResultID("llvm.memcpy between physical pointers requires a 4-byte multiple length");
+		}
+		auto u32Type = builder.declareType(Type(Type::IntegerTag {}, 32, false));
+		auto dPtrType = builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, u32Type, 8));
+		auto sPtrType = builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, u32Type, 8));
+		for (uint64_t idx = 0; idx < bytes / 4; ++idx) {
+			auto sPtr = offsetPhysicalPointer(builder, srcID, sPtrType, idx * 4);
+			auto dPtr = offsetPhysicalPointer(builder, dstID, dPtrType, idx * 4);
+			auto val = builder.encodeLoad(u32Type, sPtr, 4);
+			builder.encodeStore(dPtr, val, 4);
+		}
+		return;
+	}
+
+	const bool dstLogical = isLogicalStorageClass(dstSC);
+	const bool srcLogical = isLogicalStorageClass(srcSC);
+	if ((dstLogical && srcSC == StorageClass::PhysicalStorageBuffer) ||
+		(dstSC == StorageClass::PhysicalStorageBuffer && srcLogical))
+	{
+		const bool psbToLogical = dstLogical;
+		ResultID logPtr = psbToLogical ? dstID : srcID;
+		ResultID psbPtr = psbToLogical ? srcID : dstID;
+		StorageClass logSC = psbToLogical ? dstSC : srcSC;
+		ResultID logTargetTypeID = psbToLogical ? dstTypeOpt->targetType : srcTypeOpt->targetType;
+		auto leaves = gatherValidatedMemcpyLeaves(builder, logTargetTypeID, bytes);
+		for (const auto& leaf: leaves) {
+			size_t elemAlign = (leaf.typeInfo.backingType == Type::BackingType::Vector)
+				? builder.reverseLookupType(leaf.typeInfo.targetType)->alignment
+				: leaf.typeInfo.alignment;
+			size_t effAlign = std::gcd(elemAlign, leaf.byteOffset ? leaf.byteOffset : elemAlign);
+			if (effAlign < elemAlign) {
+				throw ImpossibleResultID("unaligned physical llvm.memcpy leaf");
+			}
+			uint8_t psbAlign = static_cast<uint8_t>(std::min<size_t>(elemAlign, 64));
+
+			ResultID lPtr = accessLogicalLeaf(builder, logPtr, logSC, leaf);
+			auto pPtrType = builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, leaf.typeID, 8));
+			auto pPtr = offsetPhysicalPointer(builder, psbPtr, pPtrType, leaf.byteOffset);
+			if (psbToLogical) {
+				auto val = builder.encodeLoad(leaf.typeID, pPtr, psbAlign);
+				builder.encodeStore(lPtr, val, 0);
+			} else {
+				auto val = builder.encodeLoad(leaf.typeID, lPtr, 0);
+				builder.encodeStore(pPtr, val, psbAlign);
+			}
+		}
+		return;
+	}
+
+	if (dstLogical && srcLogical) {
+		auto dstTargetInfo = builder.reverseLookupType(dstTypeOpt->targetType);
+		if (dstTypeOpt->targetType == srcTypeOpt->targetType && dstTargetInfo &&
+			(bytes == dstTargetInfo->size || bytes == allocationSize(*dstTargetInfo))) {
+			auto val = builder.encodeLoad(dstTypeOpt->targetType, srcID, 0);
+			builder.encodeStore(dstID, val, 0);
+			return;
+		}
+		auto dstLeaves = gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes);
+		auto srcLeaves = gatherValidatedMemcpyLeaves(builder, srcTypeOpt->targetType, bytes);
+		if (dstLeaves.size() != srcLeaves.size()) {
+			throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
+		}
+		for (size_t i = 0; i < dstLeaves.size(); ++i) {
+			if (dstLeaves[i].typeID != srcLeaves[i].typeID || dstLeaves[i].byteOffset != srcLeaves[i].byteOffset) {
+				throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
+			}
+		}
+		for (size_t i = 0; i < dstLeaves.size(); ++i) {
+			ResultID sPtr = accessLogicalLeaf(builder, srcID, srcSC, srcLeaves[i]);
+			ResultID dPtr = accessLogicalLeaf(builder, dstID, dstSC, dstLeaves[i]);
+			auto val = builder.encodeLoad(dstLeaves[i].typeID, sPtr, 0);
+			builder.encodeStore(dPtr, val, 0);
+		}
+		return;
+	}
+
+	throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 }
 
 // The type of every pointer into device or constant memory: buffer arguments, getelementptr results and addresses
@@ -4784,51 +5023,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						}
 						auto dstID = llvmValueToResultID(builder, llDst);
 						auto srcID = llvmValueToResultID(builder, llSrc);
-						auto dstTypeOpt = builder.reverseLookupType(builder.lookupResultType(dstID));
-						auto srcTypeOpt = builder.reverseLookupType(builder.lookupResultType(srcID));
-						if (!dstTypeOpt || !srcTypeOpt) {
-							throw ImpossibleResultID("llvm.memcpy pointer operand has no recorded type");
-						}
-						auto dstSC = dstTypeOpt->pointerStorageClass;
-						auto srcSC = srcTypeOpt->pointerStorageClass;
-						if (!isLogicalStorageClass(dstSC) && !isLogicalStorageClass(srcSC) && (bytes % 4) == 0) {
-							auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
-							auto dPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, dstSC, u32Type, 8));
-							auto sPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, srcSC, u32Type, 8));
-							if (builder.lookupResultType(dstID) != dPtrType) {
-								dstID = builder.encodeBitcast(dPtrType, dstID);
-								builder.setResultType(dstID, dPtrType);
-							}
-							if (builder.lookupResultType(srcID) != sPtrType) {
-								srcID = builder.encodeBitcast(sPtrType, srcID);
-								builder.setResultType(srcID, sPtrType);
-							}
-							// The words are addressed by integer arithmetic, as a getelementptr is: OpPtrAccessChain needs an
-							// ArrayStride decoration on the pointer type, which these types do not have, and without it every
-							// word lands on the first one.
-							auto uint64Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
-							auto srcAddress = builder.encodeConvertPtrToU(uint64Type, srcID);
-							auto dstAddress = builder.encodeConvertPtrToU(uint64Type, dstID);
-							for (uint64_t idx = 0; idx < bytes / 4; ++idx) {
-								auto sPtr = srcID;
-								auto dPtr = dstID;
-								if (idx != 0) {
-									auto step = builder.declareConstantScalar<uint64_t>(idx * 4);
-									sPtr = builder.encodeConvertUToPtr(sPtrType, builder.encodeArithBinop(SPIRV::Opcode::IAdd, uint64Type, srcAddress, step));
-									dPtr = builder.encodeConvertUToPtr(dPtrType, builder.encodeArithBinop(SPIRV::Opcode::IAdd, uint64Type, dstAddress, step));
-								}
-								auto val = builder.encodeLoad(u32Type, sPtr, 4);
-								builder.encodeStore(dPtr, val, 4);
-							}
-							break;
-						}
-						auto elementTypeOpt = builder.reverseLookupType(dstTypeOpt->targetType);
-						if (dstTypeOpt->targetType == srcTypeOpt->targetType && elementTypeOpt && elementTypeOpt->size == bytes) {
-							auto val = builder.encodeLoad(dstTypeOpt->targetType, srcID);
-							builder.encodeStore(dstID, val);
-							break;
-						}
-						throw std::runtime_error("Unsupported llvm.memcpy storage class/size");
+						emitMemcpy(builder, dstID, srcID, bytes);
+						break;
 					}
 
 					if (name == "air.get_read_sampler") {
