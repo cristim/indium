@@ -34,44 +34,38 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	auto vkCmdBuf = buf->commandBuffer();
 	_tracked = buf->hazardsTracked();
 
-	auto resolvesColor = [](const auto& color) {
-		return color.texture && (color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
-	};
-	auto normalizeAttachment = [&](auto& att, bool resolves) {
-		if (!att.texture || resolves) {
+	// An attachment is one level of one slice of its texture (colorAttachments[n].level and .slice), but the
+	// framebuffer takes the image view of the whole texture: all six faces of a cube, every level of a mipmapped
+	// texture, all slices of an array. A pass that renders to face 3 of a cube would render to its first layer, and
+	// one that renders to a level above 0 to level 0. Attach a 2D view of the level and slice instead, unless the
+	// pass renders to every slice of the texture (renderTargetArrayLength > 1) or the attachment is resolved, which
+	// takes no level or slice.
+	auto attachSubresource = [&](auto& attachment, bool resolves) {
+		if (!attachment.texture || resolves) {
 			return;
 		}
-		auto type = att.texture->textureType();
-		static int normLogCount = 0;
-		if (normLogCount < 24) {
-			++normLogCount;
-			fprintf(stderr, "[Indium] PreNorm[%d]: %zux%zu fmt=%d type=%d lvl=%zu slice=%zu mips=%zu arr=%zu ptr=%p\n",
-				normLogCount, att.texture->width(), att.texture->height(), (int)att.texture->pixelFormat(),
-				(int)type, att.level, att.slice, att.texture->mipmapLevelCount(), att.texture->arrayLength(),
-				(void*)att.texture.get());
+		auto type = attachment.texture->textureType();
+		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray;
+		bool wholeTexture = attachment.level == 0 && attachment.slice == 0 && attachment.texture->mipmapLevelCount() == 1 &&
+			(!hasSlices || _descriptor.renderTargetArrayLength > 1);
+		if (wholeTexture) {
+			return;
 		}
-		bool needsSliceView = att.level != 0 || att.slice != 0 ||
-			type == TextureType::eCube || type == TextureType::eCubeArray ||
-			att.texture->mipmapLevelCount() > 1 ||
-			(type == TextureType::e2DArray && _descriptor.renderTargetArrayLength <= 1);
-		if (needsSliceView) {
-			auto viewType = att.texture->sampleCount() > 1 ? TextureType::e2DMultisample : TextureType::e2D;
-			auto view = att.texture->newTextureView(att.texture->pixelFormat(), viewType, Range<size_t> { att.level, 1 }, Range<size_t> { att.slice, 1 });
-			if (view) {
-				att.texture = view;
-				att.level = 0;
-				att.slice = 0;
-			}
+		auto viewType = attachment.texture->sampleCount() > 1 ? TextureType::e2DMultisample : TextureType::e2D;
+		if (auto view = attachment.texture->newTextureView(attachment.texture->pixelFormat(), viewType, Range<size_t> { attachment.level, 1 }, Range<size_t> { attachment.slice, 1 })) {
+			attachment.texture = view;
+			attachment.level = 0;
+			attachment.slice = 0;
 		}
 	};
 	for (auto& color: _descriptor.colorAttachments) {
-		normalizeAttachment(color, resolvesColor(color));
+		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
 	}
 	if (_descriptor.depthAttachment) {
-		normalizeAttachment(*_descriptor.depthAttachment, false);
+		attachSubresource(*_descriptor.depthAttachment, false);
 	}
 	if (_descriptor.stencilAttachment) {
-		normalizeAttachment(*_descriptor.stencilAttachment, false);
+		attachSubresource(*_descriptor.stencilAttachment, false);
 	}
 	const auto& descriptor = _descriptor;
 
