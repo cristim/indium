@@ -95,6 +95,9 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	if (!firstTexture && (descriptor.renderTargetWidth == 0 || descriptor.renderTargetHeight == 0)) {
 		return;
 	}
+	auto resolvesColor = [](const auto& color) {
+		return color.texture && (color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
+	};
 	for (const auto& color : descriptor.colorAttachments) {
 		_resolvedInPass.push_back(resolvesColor(color));
 		if (!color.texture) {
