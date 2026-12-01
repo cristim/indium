@@ -264,8 +264,15 @@ void write(Writer& out, const Iridium::ArgumentInfo& value) {
 	}
 }
 
+void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value) {
+	const auto& [name, type, location] = value;
+	out.string(name);
+	out.string(type);
+	out.u32(location);
+}
+
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -281,6 +288,10 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	}
 	out.u32(static_cast<uint32_t>(arguments.size()));
 	for (const auto& item: arguments) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(stageInterface.size()));
+	for (const auto& item: stageInterface) {
 		write(out, item);
 	}
 	out.u64(maxTotalThreadsPerThreadgroup);
@@ -313,7 +324,8 @@ constexpr size_t minBindingBytes = 1 + 8 + 8 + 1 + 8 + 1;
 constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
-constexpr size_t minFunctionBytes = 1 + 4 * 4 + 8 + 1;
+constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
+constexpr size_t minFunctionBytes = 1 + 4 * 5 + 8 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -375,12 +387,19 @@ void readList(Reader& in, std::vector<T>& list, size_t minimumBytes) {
 	}
 }
 
+void read(Reader& in, Iridium::FunctionInfo::StageInterfaceField& value) {
+	value.name = in.string();
+	value.type = in.string();
+	value.location = in.u32();
+}
+
 void read(Reader& in, Iridium::FunctionInfo& value) {
 	value.type = in.enumerator<Iridium::FunctionType>();
 	readList(in, value.functionConstants, minFunctionConstantBytes);
 	readList(in, value.bindings, minBindingBytes);
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
 	readList(in, value.arguments, minArgumentBytes);
+	readList(in, value.stageInterface, minStageInterfaceFieldBytes);
 	value.maxTotalThreadsPerThreadgroup = in.size();
 	if (in.boolean()) {
 		std::array<uint32_t, 6> ids;

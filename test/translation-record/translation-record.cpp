@@ -88,6 +88,8 @@ Indium::TranslationCache::Entry handMade() {
 	argument.members.push_back(StructMemberInfo { 32, "float4", "color" });
 	argument.members.push_back(StructMemberInfo { 48, "int", "count" });
 	vertex.arguments.push_back(argument);
+	vertex.stageInterface.push_back(FunctionInfo::StageInterfaceField { "color", "Dv4_f", 1 });
+	vertex.stageInterface.push_back(FunctionInfo::StageInterfaceField { "uv", "Dv2_f", 2 });
 	vertex.maxTotalThreadsPerThreadgroup = 1024;
 	vertex.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 1, 2, 3, 4, 5, 6 };
 	entry.outputInfo.functionInfos["vertex_main"] = vertex;
@@ -126,6 +128,8 @@ void testHandMade() {
 	report(vertex.arguments.size() == 1 && vertex.arguments[0].name == "uniforms" && vertex.arguments[0].typeName == "Uniforms" && vertex.arguments[0].size == 64 &&
 		vertex.arguments[0].alignment == 16 && vertex.arguments[0].members.size() == 2 && vertex.arguments[0].members[1].name == "count" &&
 		vertex.arguments[0].members[1].offset == 48, "arguments and their members");
+	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" &&
+		vertex.stageInterface[1].location == 2, "stage interface");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
 	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
 }
