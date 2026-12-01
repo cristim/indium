@@ -614,6 +614,39 @@ static uint32_t airInterfaceLocation(LLVMValueRef descriptor, uint32_t fallback)
 	return fallback;
 }
 
+// The name and type of a varying that Metal pairs by them, from its AIR descriptor: one whose key is
+// `generated(<length><name><type>)`, which is what Metal's compiler gives a member with no [[user(...)]], with the
+// member's name and its type as the Itanium ABI mangles it (`generated(8texcoordDv2_f)` for `float2 texcoord`). That
+// is the type itself, while air.arg_type_name is only how the source spelled it.
+// Returns false for every other descriptor: one with user(...), with a key of another form or without air.arg_name.
+static bool airGeneratedVarying(LLVMValueRef descriptor, std::string& name, std::string& type) {
+	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
+	constexpr std::string_view prefix = "generated(";
+	std::string_view generated;
+	for (size_t i = 0; i < operands.size(); ++i) {
+		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) {
+			continue;
+		}
+		auto key = llvmMDStringToStringView(operands[i]);
+		if (key.substr(0, 5) == "user(") {
+			return false;
+		}
+		if (key.size() > prefix.size() && key.substr(0, prefix.size()) == prefix && key.back() == ')') {
+			generated = key.substr(prefix.size(), key.size() - prefix.size() - 1);
+		}
+		if (key == "air.arg_name" && i + 1 < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
+			name = std::string(llvmMDStringToStringView(operands[i + 1]));
+		}
+	}
+	auto length = std::to_string(name.size());
+	if (name.empty() || generated.substr(0, length.size()) != length || generated.substr(length.size(), name.size()) != name) {
+		return false;
+	}
+	type = std::string(generated.substr(length.size() + name.size()));
+	return !type.empty();
+}
+
 static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef llvmValue) {
 	using namespace Iridium::SPIRV;
 
@@ -3382,6 +3415,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		});
 	};
 
+	// the varyings of this function, for pairing it with the other stage (see FunctionInfo::stageInterface)
+	bool stageInterfacePositional = false;
+	auto recordVarying = [&](LLVMValueRef descriptor, uint32_t location) {
+		std::string name, type;
+		if (!airGeneratedVarying(descriptor, name, type)) {
+			stageInterfacePositional = true;
+			return;
+		}
+		funcInfo.stageInterface.push_back({ name, type, location });
+	};
+
 	if (DynamicLLVM::LLVMGetTypeKind(funcRetType) == LLVMStructTypeKind) {
 		// analyze return value and mark special values (like the position)
 		uint32_t location = 0;
@@ -3399,6 +3443,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 				auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
+				if (funcInfo.type == FunctionType::Vertex) {
+					recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
+				}
 				++location;
 				_outputValueIDs.push_back(var);
 				builder.referenceGlobalVariable(var);
@@ -3416,6 +3463,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { returnValueOperands.empty() ? 0 : airInterfaceLocation(returnValueOperands[0], 0) } });
+			if (!returnValueOperands.empty() && funcInfo.type == FunctionType::Vertex) {
+				recordVarying(returnValueOperands[0], airInterfaceLocation(returnValueOperands[0], 0));
+			}
 			_outputValueIDs.push_back(var);
 			builder.referenceGlobalVariable(var);
 		}
@@ -3684,6 +3734,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto load = builder.encodeLoad(type, var);
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
+			recordVarying(parameterOperand, airInterfaceLocation(parameterOperand, paramLocation));
 			++paramLocation;
 
 			builder.referenceGlobalVariable(var);
@@ -3846,6 +3897,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(target, llparamVal);
 			builder.setResultType(target, resultType);
 		}
+	}
+
+	// Varyings are paired by name and type only when every one of the function has the generated key that says both.
+	// With any other (a user(...) attribute, a key of another form, an output such as the point size) the function
+	// keeps the locations it has: relocating only some could put two at one location, and what is not known to be
+	// paired by name stays paired by position, as it was before there was any pairing.
+	if (stageInterfacePositional) {
+		funcInfo.stageInterface.clear();
 	}
 
 	// now look for textures and assign bindings for them

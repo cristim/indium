@@ -142,6 +142,25 @@ namespace Iridium {
 		std::vector<EmbeddedSampler> embeddedSamplers;
 		std::vector<ArgumentInfo> arguments;
 
+		/**
+		 * The varyings that link a vertex function to a fragment function: for a vertex function its outputs, for
+		 * a fragment function its inputs. Metal links a varying with no [[user(...)]] attribute by its name and type,
+		 * so the fragment function's locations have to be taken from the vertex function that it is paired with.
+		 *
+		 * Empty unless every varying of the function has the key Metal's compiler generates for such a member,
+		 * `generated(<length><name><type>)`: a function with any other varying ([[user(locnN)]], [[user(name)]], a
+		 * key of another form, a point size output) keeps its locations and is paired by position.
+		 *
+		 * `name` is the member's name and `type` the mangled type of that key (`Dv2_f` for float2), which only
+		 * tells whether two varyings have the same type.
+		 */
+		struct StageInterfaceField {
+			std::string name;
+			std::string type;
+			uint32_t location = 0;
+		};
+		std::vector<StageInterfaceField> stageInterface;
+
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;
 
