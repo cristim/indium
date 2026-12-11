@@ -23,6 +23,46 @@
 #include <mutex>
 #include <string>
 
+// Render-pass trace for the tiled-window flicker investigation (2026-12-06). INDIUM_TRACE_PASSES=1 prints one line per
+// render pass at endEncoding(): target size, viewport, draw count and hashes of what the pass bound. No behaviour change;
+// the state lives here, keyed by the encoder, so no class layout changes.
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <time.h>
+#include <unordered_map>
+namespace {
+	struct TraceState {
+		uint64_t tptr = 0xcbf29ce484222325ULL, vb = 0xcbf29ce484222325ULL, fb = 0xcbf29ce484222325ULL, bufs = 0xcbf29ce484222325ULL, tex = 0xcbf29ce484222325ULL, pipe = 0xcbf29ce484222325ULL, draws_h = 0xcbf29ce484222325ULL;
+		unsigned draws = 0;
+		double vp[4] = { 0, 0, 0, 0 };
+	};
+	std::mutex traceMutex;
+	std::unordered_map<const void*, TraceState> traceStates;
+	bool traceOn() {
+		static const bool on = getenv("INDIUM_TRACE_PASSES") != nullptr;
+		return on;
+	}
+	uint64_t traceMix(uint64_t h, const void* p, size_t n) {
+		const unsigned char* b = static_cast<const unsigned char*>(p);
+		for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; }
+		return h;
+	}
+	uint64_t traceMix64(uint64_t h, uint64_t v) { return traceMix(h, &v, sizeof v); }
+	TraceState& traceState(const void* key) { return traceStates[key]; }
+	uint64_t traceBufferHash(const std::shared_ptr<Indium::Buffer>& buffer, size_t offset) {
+		uint64_t h = 0xcbf29ce484222325ULL;
+		if (!buffer) return h;
+		void* contents = buffer->contents();
+		size_t length = buffer->length();
+		if (contents && offset < length) {
+			h = traceMix(h, static_cast<const char*>(contents) + offset, std::min<size_t>(64, length - offset));
+		}
+		return h;
+	}
+}
+
+
 Indium::RenderCommandEncoder::~RenderCommandEncoder() {};
 
 Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& inDescriptor):
@@ -570,6 +610,7 @@ bool Indium::PrivateRenderCommandEncoder::readsInputAttachments() const {
 };
 
 void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
+	if (traceOn()) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.pipe = traceMix64(t.pipe, (uint64_t)(uintptr_t)renderPipelineState.get()); }
 	if (!_renderPass) return;
 	auto buf = _privateCommandBuffer.lock();
 	auto pipeline = std::dynamic_pointer_cast<PrivateRenderPipelineState>(renderPipelineState);
@@ -632,6 +673,7 @@ void Indium::PrivateRenderCommandEncoder::setViewport(const Viewport& viewport) 
 };
 
 void Indium::PrivateRenderCommandEncoder::setViewports(const Viewport* viewports, size_t count) {
+	if (traceOn() && count > 0) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.vp[0] = viewports[0].originX; t.vp[1] = viewports[0].originY; t.vp[2] = viewports[0].width; t.vp[3] = viewports[0].height; }
 	if (!_renderPass) return;
 	auto buf = _privateCommandBuffer.lock();
 	std::vector<VkViewport> tmp;
@@ -867,6 +909,7 @@ void Indium::PrivateRenderCommandEncoder::bindPipeline(VkCommandBuffer commandBu
 };
 
 void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) {
+	if (traceOn()) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); ++t.draws; t.draws_h = traceMix64(traceMix64(t.draws_h, vertexCount), instanceCount); }
 	if (!_renderPass) return;
 	if (!_privatePSO) {
 		return;
@@ -924,6 +967,7 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 };
 
 void Indium::PrivateRenderCommandEncoder::setVertexBytes(const void* bytes, size_t length, size_t index) {
+	if (traceOn()) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.vb = traceMix(traceMix64(t.vb, index), bytes, length); }
 	auto cmdBuf = _privateCommandBuffer.lock();
 	_functionResources[0].setBytes(cmdBuf->device(), _scratch, _keepAliveBuffers, bytes, length, index);
 };
@@ -1093,6 +1137,19 @@ void Indium::PrivateRenderCommandEncoder::resolveLateColorAttachments(VkCommandB
 };
 
 void Indium::PrivateRenderCommandEncoder::endEncoding() {
+	if (traceOn()) {
+		TraceState t;
+		{
+			std::scoped_lock traceLock(traceMutex);
+			auto it = traceStates.find(this);
+			if (it != traceStates.end()) { t = it->second; traceStates.erase(it); }
+		}
+		size_t tw = 0, th = 0;
+		if (!_descriptor.colorAttachments.empty() && _descriptor.colorAttachments[0].texture) { tw = _descriptor.colorAttachments[0].texture->width(); th = _descriptor.colorAttachments[0].texture->height(); }
+		struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+		fprintf(stderr, "[indium-trace] %ld.%06ld pass tgt=%zux%zu vp=%g,%g,%g,%g draws=%u pipe=%016llx vb=%016llx fb=%016llx bufs=%016llx tex=%016llx drawsh=%016llx tptr=%016llx\n", (long)ts.tv_sec, ts.tv_nsec / 1000, tw, th, t.vp[0], t.vp[1], t.vp[2], t.vp[3], t.draws, (unsigned long long)t.pipe, (unsigned long long)t.vb, (unsigned long long)t.fb, (unsigned long long)t.bufs, (unsigned long long)t.tex, (unsigned long long)t.draws_h, (unsigned long long)t.tptr);
+		fflush(stderr);
+	}
 	auto buf = _privateCommandBuffer.lock();
 	if (!_renderPass) {
 		if (!_tracked) {
@@ -1133,6 +1190,7 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 };
 
 void Indium::PrivateRenderCommandEncoder::setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	if (traceOn()) { auto h = traceBufferHash(buffer, offset); std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.bufs = traceMix64(traceMix64(traceMix64(t.bufs, 0x100 + index), offset), h); }
 	_functionResources[0].setBuffer(buffer, offset, index);
 };
 
@@ -1167,6 +1225,7 @@ void Indium::PrivateRenderCommandEncoder::setVertexSamplerStates(const std::vect
 };
 
 void Indium::PrivateRenderCommandEncoder::setVertexTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	if (traceOn() && texture) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.tex = traceMix64(traceMix64(traceMix64(t.tex, 0x100 + index), texture->width()), texture->height()); t.tptr = traceMix64(traceMix64(t.tptr, 0x100 + index), (uint64_t)(uintptr_t)texture.get()); }
 	_functionResources[0].setTexture(texture, index);
 };
 
@@ -1177,11 +1236,13 @@ void Indium::PrivateRenderCommandEncoder::setVertexTextures(const std::vector<st
 };
 
 void Indium::PrivateRenderCommandEncoder::setFragmentBytes(const void* bytes, size_t length, size_t index) {
+	if (traceOn()) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.fb = traceMix(traceMix64(t.fb, index), bytes, length); }
 	auto cmdBuf = _privateCommandBuffer.lock();
 	_functionResources[1].setBytes(cmdBuf->device(), _scratch, _keepAliveBuffers, bytes, length, index);
 };
 
 void Indium::PrivateRenderCommandEncoder::setFragmentBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	if (traceOn()) { auto h = traceBufferHash(buffer, offset); std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.bufs = traceMix64(traceMix64(traceMix64(t.bufs, 0x200 + index), offset), h); }
 	_functionResources[1].setBuffer(buffer, offset, index);
 };
 
@@ -1216,6 +1277,7 @@ void Indium::PrivateRenderCommandEncoder::setFragmentSamplerStates(const std::ve
 };
 
 void Indium::PrivateRenderCommandEncoder::setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	if (traceOn() && texture) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); t.tex = traceMix64(traceMix64(traceMix64(t.tex, 0x200 + index), texture->width()), texture->height()); t.tptr = traceMix64(traceMix64(t.tptr, 0x200 + index), (uint64_t)(uintptr_t)texture.get()); }
 	_functionResources[1].setTexture(texture, index);
 };
 
@@ -1226,6 +1288,7 @@ void Indium::PrivateRenderCommandEncoder::setFragmentTextures(std::vector<std::s
 };
 
 void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) {
+	if (traceOn()) { std::scoped_lock traceLock(traceMutex); auto& t = traceState(this); ++t.draws; t.draws_h = traceMix64(t.draws_h, indexCount); }
 	if (!_renderPass) return;
 	if (!_privatePSO) {
 		return;
