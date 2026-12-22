@@ -12,7 +12,7 @@ clang -w -I"$t/cctools/cctools/include" "$t/darling/src/buildtools/elfdep.c" -o 
 cmake -S "$t/cm" -B "$t/cm/b" >/dev/null; echo "definitions: $(cat "$t/cm/b/defs")"
 soname=$(sed -n 's/.*HOST_LLVM_SONAME="\([^"]*\)".*/\1/p' "$t/cm/b/defs"); [ -n "$soname" ]
 i=0; for f in src/iridium/dynamic-llvm.cpp src/indium/dynamic-vk.cpp; do
-  i=$((i+1)); { echo "#define HOST_LLVM_SONAME \"$soname\""; grep -E '__TEXT,__elfname' "$f"; } > "$t/m$i.cpp"
+  i=$((i+1)); { echo "#define HOST_LLVM_SONAME \"$soname\""; grep -E '__TEXT,__elfoptional' "$f"; } > "$t/m$i.cpp"
   clang -target arm64-apple-macos11 -ffreestanding -c "$t/m$i.cpp" -o "$t/w/debian/tmp/gui/m$i.o"
   "$t/w/debbuild/src/buildtools/elfdep" --classify "$t/w/debian/tmp/gui/m$i.o"
 done
@@ -20,7 +20,7 @@ if command -v dpkg-shlibdeps; then
   ln -s "$t/darling/tools/debian" "$t/w/tools/debian"; cd "$t/w"
   printf 'Source: x\n\nPackage: darling-gui\nArchitecture: any\nDescription: x\n' > debian/control
   tools/debian/make-shlibdeps gui; echo "RESULT $(. /etc/os-release; echo "$PRETTY_NAME"): $(cat debian/darling-gui.substvars)"
-  grep -q '^macho:Depends=.*libllvm' debian/darling-gui.substvars; grep -q 'libvulkan1' debian/darling-gui.substvars
+  grep -q '^machoOptional:Depends=.*libllvm' debian/darling-gui.substvars; grep -q 'libvulkan1' debian/darling-gui.substvars
 else
   for m in "$t"/w/debian/tmp/gui/*.o; do r=$(echo "$m" | sh "$t/darling/tools/rpm/darling-deps.req" 64 "$t/w/debbuild/src/buildtools/elfdep"); echo "RESULT $(. /etc/os-release; echo "$PRETTY_NAME"): $r -> $(rpm -q --whatprovides "$r")"; done
 fi

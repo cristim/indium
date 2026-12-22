@@ -10,8 +10,8 @@
 	extern "C" struct elf_calls* _elfcalls;
 
 	#ifdef HOST_LLVM_SONAME
-		// Darling's package tooling (elfdep) reads this section to make the package depend on the library.
-		__attribute__((used, section("__TEXT,__elfname"))) static const char hostLibrarySoname[] = HOST_LLVM_SONAME;
+		// Darling's package tooling (elfdep) reads this section to make the package recommend the library.
+		__attribute__((used, section("__TEXT,__elfoptional"))) static const char hostLibrarySoname[] = HOST_LLVM_SONAME;
 	#endif
 #endif
 

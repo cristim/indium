@@ -295,16 +295,15 @@ if (DARLING)
 		OUTPUT_VARIABLE HOST_LLVM_LIBFILE
 		OUTPUT_STRIP_TRAILING_WHITESPACE
 	)
-	find_program(INDIUM_READELF NAMES readelf llvm-readelf HINTS "${LLVM_TOOLS_BINARY_DIR}")
 	execute_process(
-		COMMAND "${INDIUM_READELF}" -d "${HOST_LLVM_LIBFILE}"
+		COMMAND "${CMAKE_READELF}" -d "${HOST_LLVM_LIBFILE}"
 		OUTPUT_VARIABLE HOST_LLVM_DYNAMIC
 		ERROR_QUIET
 	)
 	if (HOST_LLVM_DYNAMIC MATCHES "SONAME[^\n]*\\[([^]\n]+)\\]")
 		target_compile_definitions(iridium PRIVATE "HOST_LLVM_SONAME=\"${CMAKE_MATCH_1}\"")
 	else()
-		message(WARNING "Cannot read the soname of ${HOST_LLVM_LIBFILE}; packages of this build will not depend on LLVM")
+		message(WARNING "Cannot read the soname of ${HOST_LLVM_LIBFILE}; packages of this build will not recommend LLVM")
 	endif()
 endif()
 
