@@ -1,0 +1,19 @@
+name: proof host libraries
+on: { push: { branches: [ "ci-proof/host-libraries" ] } }
+permissions: { contents: read }
+jobs:
+  deps:
+    strategy:
+      fail-fast: false
+      matrix: { image: [ "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04", "debian:12", "debian:13", "fedora:43", "fedora:44" ] }
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - name: Install
+        run: |
+          if command -v apt-get; then apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends git ca-certificates clang llvm-dev cmake make g++ dpkg-dev binutils libvulkan-dev libvulkan1 >/dev/null
+          else dnf install -yq git clang llvm-devel cmake make gcc-c++ binutils vulkan-loader-devel >/dev/null; fi
+      - uses: actions/checkout@v4
+      - name: Prove
+        run: bash ci-proof.sh
